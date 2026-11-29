@@ -1,0 +1,402 @@
+package me.mapacheee.extendedhorizons.chunk;
+
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.GlobalPalette;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+
+/**
+ * Lossless 3D exterior shell extraction for distant chunks.
+ *
+ * <p>Uses a 256-bit (4 x long) per-layer bitboard flood-fill seeded from the chunk top and
+ * sky-lit perimeter voxels to identify exterior space (including air, water, glass, leaves,
+ * and all non-occluding blocks). Every exterior voxel and every 1-block-thick solid shell voxel
+ * touching exterior space is preserved verbatim; only completely sealed interior voxels
+ * (buried rock, sealed underground caves, and sealed rooms) are unified into a single opaque
+ * filler block so client face-culling stays intact and underground sections collapse.
+ */
+final class ChunkShell {
+
+  private static final long NOT_X0 = 0xFFFE_FFFE_FFFE_FFFEL;
+  private static final long NOT_X15 = 0x7FFF_7FFF_7FFF_7FFFL;
+  private static final long[] EDGE_MASK = {
+    0x8001_8001_8001_FFFFL,
+    0x8001_8001_8001_8001L,
+    0x8001_8001_8001_8001L,
+    0xFFFF_8001_8001_8001L
+  };
+  private static final ThreadLocal<int[]> INDICES = ThreadLocal.withInitial(() -> new int[4096]);
+
+  private ChunkShell() {
+  }
+
+  static boolean supported(ServerLevel level) {
+    return !level.dimensionType().hasCeiling() && level.dimension() != Level.NETHER;
+  }
+
+  static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight, DataLayer[] blockLight) {
+    if (!supported(level) || sections.length == 0) {
+      return Result.NONE;
+    }
+    int highestSection = -1;
+    for (int i = sections.length - 1; i >= 0; i--) {
+      if (!sections[i].hasOnlyAir()) {
+        highestSection = i;
+        break;
+      }
+    }
+    if (highestSection < 0) {
+      return Result.NONE;
+    }
+    int activeSections = highestSection + 1;
+    int height = activeSections * 16;
+    int minSectionY = level.getMinSectionY();
+    int minY = minSectionY * 16;
+    long[][] opaque = new long[height][4];
+    long[][] seeds = new long[height][4];
+
+    for (int s = 0; s < activeSections; s++) {
+      LevelChunkSection section = sections[s];
+      if (section.hasOnlyAir()) {
+        seedAllLayerEdges(seeds, s * 16, skyLight != null ? skyLight[s + 1] : null);
+        continue;
+      }
+      fillOpaqueAndSeeds(section, opaque, seeds, s * 16, skyLight != null ? skyLight[s + 1] : null);
+    }
+
+    // Seed the top layer of the active region (above highestSection is pure air).
+    int topLayer = height - 1;
+    for (int w = 0; w < 4; w++) {
+      seeds[topLayer][w] |= ~opaque[topLayer][w];
+    }
+
+    long[][] exterior = floodFillExterior(opaque, seeds, height);
+    int seamGuardMinY = Math.max(0, (level.getSeaLevel() - 16) - minY);
+    long[][] keep = computeKeepMask(exterior, height, seamGuardMinY);
+
+    BlockState upperFiller = level.dimension() == Level.END ? Blocks.END_STONE.defaultBlockState() : Blocks.STONE.defaultBlockState();
+    BlockState lowerFiller = level.dimension() == Level.END ? upperFiller : Blocks.DEEPSLATE.defaultBlockState();
+
+    boolean[] fullyUnified = new boolean[sections.length];
+    for (int s = 0; s < activeSections; s++) {
+      int baseY = s * 16;
+      boolean anyKept = false;
+      boolean allKept = true;
+      for (int ly = 0; ly < 16; ly++) {
+        long[] layer = keep[baseY + ly];
+        long orAll = layer[0] | layer[1] | layer[2] | layer[3];
+        long andAll = layer[0] & layer[1] & layer[2] & layer[3];
+        if (orAll != 0L) {
+          anyKept = true;
+        }
+        if (andAll != -1L) {
+          allKept = false;
+        }
+      }
+      if (allKept) {
+        continue;
+      }
+      int sectionY = minSectionY + s;
+      BlockState filler = sectionY < 0 ? lowerFiller : upperFiller;
+      if (!anyKept) {
+        sections[s] = singleValueSection(level, sections[s], filler);
+        fullyUnified[s] = true;
+      } else {
+        sections[s] = applyKeepMask(level, sections[s], keep, baseY, filler);
+      }
+    }
+
+    // Strip light layers only for fully unified interior sections whose neighbors are also fully unified.
+    for (int s = 0; s < activeSections; s++) {
+      if (!fullyUnified[s]) {
+        continue;
+      }
+      boolean belowUnified = s == 0 || fullyUnified[s - 1];
+      boolean aboveUnified = s + 1 < activeSections && fullyUnified[s + 1];
+      if (belowUnified && aboveUnified) {
+        int lightIndex = s + 1;
+        if (skyLight != null && lightIndex < skyLight.length) {
+          skyLight[lightIndex] = null;
+        }
+        if (blockLight != null && lightIndex < blockLight.length) {
+          blockLight[lightIndex] = null;
+        }
+      }
+    }
+
+    return new Result(keep, minY, height);
+  }
+
+  private static void seedAllLayerEdges(long[][] seeds, int baseY, DataLayer skyLayer) {
+    for (int ly = 0; ly < 16; ly++) {
+      if (skyLayer == null) {
+        continue;
+      }
+      long[] seed = seeds[baseY + ly];
+      seedPerimeter(seed, skyLayer, ly);
+    }
+  }
+
+  private static void fillOpaqueAndSeeds(LevelChunkSection section, long[][] opaque, long[][] seeds,
+    int baseY, DataLayer skyLayer) {
+    PalettedContainer<BlockState> states = section.getStates();
+    var data = states.data;
+    var palette = data.palette();
+    if (!(palette instanceof GlobalPalette<?>)) {
+      int paletteSize = palette.getSize();
+      boolean[] opaquePalette = new boolean[paletteSize];
+      for (int id = 0; id < paletteSize; id++) {
+        opaquePalette[id] = isFullOccluder(palette.valueFor(id));
+      }
+      int[] indices = INDICES.get();
+      data.storage().unpack(indices);
+      for (int ly = 0; ly < 16; ly++) {
+        long[] layerOpaque = opaque[baseY + ly];
+        int yOffset = ly << 8;
+        for (int z = 0; z < 16; z++) {
+          int rowOffset = yOffset | (z << 4);
+          int w = z >>> 2;
+          int shiftBase = (z & 3) << 4;
+          long rowBits = 0L;
+          for (int x = 0; x < 16; x++) {
+            if (opaquePalette[indices[rowOffset | x]]) {
+              rowBits |= 1L << x;
+            }
+          }
+          layerOpaque[w] |= rowBits << shiftBase;
+        }
+        if (skyLayer != null) {
+          seedPerimeter(seeds[baseY + ly], skyLayer, ly);
+        }
+      }
+      return;
+    }
+
+    for (int ly = 0; ly < 16; ly++) {
+      long[] layerOpaque = opaque[baseY + ly];
+      for (int z = 0; z < 16; z++) {
+        int w = z >>> 2;
+        int shiftBase = (z & 3) << 4;
+        long rowBits = 0L;
+        for (int x = 0; x < 16; x++) {
+          if (isFullOccluder(section.getBlockState(x, ly, z))) {
+            rowBits |= 1L << x;
+          }
+        }
+        layerOpaque[w] |= rowBits << shiftBase;
+      }
+      if (skyLayer != null) {
+        seedPerimeter(seeds[baseY + ly], skyLayer, ly);
+      }
+    }
+  }
+
+  private static void seedPerimeter(long[] seed, DataLayer skyLayer, int ly) {
+    if (skyLayer.isEmpty()) {
+      return;
+    }
+    for (int i = 0; i < 16; i++) {
+      if (skyLayer.get(i, ly, 0) > 0) {
+        seed[0] |= 1L << i;
+      }
+      if (skyLayer.get(i, ly, 15) > 0) {
+        seed[3] |= 1L << (48 + i);
+      }
+      if (i > 0 && i < 15) {
+        int w = i >>> 2;
+        int shiftBase = (i & 3) << 4;
+        if (skyLayer.get(0, ly, i) > 0) {
+          seed[w] |= 1L << shiftBase;
+        }
+        if (skyLayer.get(15, ly, i) > 0) {
+          seed[w] |= 1L << (shiftBase + 15);
+        }
+      }
+    }
+  }
+
+  private static boolean isFullOccluder(BlockState state) {
+    return state.canOcclude() && state.isSolidRender();
+  }
+
+  private static LevelChunkSection singleValueSection(ServerLevel level, LevelChunkSection source, BlockState filler) {
+    var states = new PalettedContainer<>(filler, level.palettedContainerFactory().blockStatesStrategy());
+    LevelChunkSection unified = new LevelChunkSection(states, source.getBiomes().copy());
+    unified.recalcBlockCounts();
+    return unified;
+  }
+
+  private static LevelChunkSection applyKeepMask(ServerLevel level, LevelChunkSection source,
+    long[][] keep, int baseY, BlockState filler) {
+    LevelChunkSection result = new LevelChunkSection(level.palettedContainerFactory().createForBlockStates(),
+      source.getBiomes().copy());
+    for (int ly = 0; ly < 16; ly++) {
+      long[] layerKeep = keep[baseY + ly];
+      for (int z = 0; z < 16; z++) {
+        long rowMask = (layerKeep[z >>> 2] >>> ((z & 3) << 4)) & 0xFFFFL;
+        for (int x = 0; x < 16; x++) {
+          BlockState state = ((rowMask >>> x) & 1L) != 0L ? source.getBlockState(x, ly, z) : filler;
+          result.setBlockState(x, ly, z, state, false);
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Pure 3D bitboard flood-fill for exterior space. Package-private for direct unit testing.
+   */
+  static long[][] floodFillExterior(long[][] opaque, long[][] seeds, int height) {
+    long[][] exterior = new long[height][4];
+    for (int y = 0; y < height; y++) {
+      for (int w = 0; w < 4; w++) {
+        exterior[y][w] = seeds[y][w] & ~opaque[y][w];
+      }
+    }
+
+    boolean changed = true;
+    while (changed) {
+      changed = false;
+      // Top-down pass
+      for (int y = height - 1; y >= 0; y--) {
+        if (y + 1 < height) {
+          changed |= mergeVertical(exterior[y], exterior[y + 1], opaque[y]);
+        }
+        changed |= expandHorizontal(exterior[y], opaque[y]);
+      }
+      if (!changed) {
+        break;
+      }
+      // Bottom-up pass
+      changed = false;
+      for (int y = 0; y < height; y++) {
+        if (y > 0) {
+          changed |= mergeVertical(exterior[y], exterior[y - 1], opaque[y]);
+        }
+        changed |= expandHorizontal(exterior[y], opaque[y]);
+      }
+    }
+    return exterior;
+  }
+
+  /**
+   * Computes which voxels must be kept verbatim: exterior voxels, 6-neighbor solid shell voxels
+   * adjacent to exterior space, and conservative perimeter blocks above seamGuardMinY.
+   */
+  static long[][] computeKeepMask(long[][] exterior, int height, int seamGuardMinY) {
+    long[][] keep = new long[height][4];
+    for (int y = 0; y < height; y++) {
+      long[] cur = exterior[y];
+      long w0 = cur[0];
+      long w1 = cur[1];
+      long w2 = cur[2];
+      long w3 = cur[3];
+
+      long k0 = w0 | ((w0 << 1) & NOT_X0) | ((w0 >>> 1) & NOT_X15) | (w0 << 16) | (w0 >>> 16) | (w1 << 48);
+      long k1 = w1 | ((w1 << 1) & NOT_X0) | ((w1 >>> 1) & NOT_X15) | (w1 << 16) | (w0 >>> 48) | (w1 >>> 16) | (w2 << 48);
+      long k2 = w2 | ((w2 << 1) & NOT_X0) | ((w2 >>> 1) & NOT_X15) | (w2 << 16) | (w1 >>> 48) | (w2 >>> 16) | (w3 << 48);
+      long k3 = w3 | ((w3 << 1) & NOT_X0) | ((w3 >>> 1) & NOT_X15) | (w3 << 16) | (w2 >>> 48) | (w3 >>> 16);
+
+      if (y + 1 < height) {
+        long[] up = exterior[y + 1];
+        k0 |= up[0];
+        k1 |= up[1];
+        k2 |= up[2];
+        k3 |= up[3];
+      }
+      if (y > 0) {
+        long[] down = exterior[y - 1];
+        k0 |= down[0];
+        k1 |= down[1];
+        k2 |= down[2];
+        k3 |= down[3];
+      }
+      if (y >= seamGuardMinY) {
+        k0 |= EDGE_MASK[0];
+        k1 |= EDGE_MASK[1];
+        k2 |= EDGE_MASK[2];
+        k3 |= EDGE_MASK[3];
+      }
+
+      keep[y][0] = k0;
+      keep[y][1] = k1;
+      keep[y][2] = k2;
+      keep[y][3] = k3;
+    }
+    return keep;
+  }
+
+  private static boolean mergeVertical(long[] target, long[] neighbor, long[] opaque) {
+    boolean changed = false;
+    for (int w = 0; w < 4; w++) {
+      long added = neighbor[w] & ~opaque[w];
+      long next = target[w] | added;
+      if (next != target[w]) {
+        target[w] = next;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private static boolean expandHorizontal(long[] layer, long[] opaque) {
+    boolean anyChanged = false;
+    long o0 = ~opaque[0];
+    long o1 = ~opaque[1];
+    long o2 = ~opaque[2];
+    long o3 = ~opaque[3];
+    while (true) {
+      long w0 = layer[0];
+      long w1 = layer[1];
+      long w2 = layer[2];
+      long w3 = layer[3];
+
+      long n0 = (w0 | ((w0 << 1) & NOT_X0) | ((w0 >>> 1) & NOT_X15) | (w0 << 16) | (w0 >>> 16) | (w1 << 48)) & o0;
+      long n1 = (w1 | ((w1 << 1) & NOT_X0) | ((w1 >>> 1) & NOT_X15) | (w1 << 16) | (w0 >>> 48) | (w1 >>> 16) | (w2 << 48)) & o1;
+      long n2 = (w2 | ((w2 << 1) & NOT_X0) | ((w2 >>> 1) & NOT_X15) | (w2 << 16) | (w1 >>> 48) | (w2 >>> 16) | (w3 << 48)) & o2;
+      long n3 = (w3 | ((w3 << 1) & NOT_X0) | ((w3 >>> 1) & NOT_X15) | (w3 << 16) | (w2 >>> 48) | (w3 >>> 16)) & o3;
+
+      if (n0 == w0 && n1 == w1 && n2 == w2 && n3 == w3) {
+        return anyChanged;
+      }
+      layer[0] = n0;
+      layer[1] = n1;
+      layer[2] = n2;
+      layer[3] = n3;
+      anyChanged = true;
+    }
+  }
+
+  static final class Result {
+    static final Result NONE = new Result(null, 0, 0);
+
+    private final long[][] keep;
+    private final int minY;
+    private final int height;
+
+    private Result(long[][] keep, int minY, int height) {
+      this.keep = keep;
+      this.minY = minY;
+      this.height = height;
+    }
+
+    boolean keepBlock(int x, int y, int z) {
+      if (this.keep == null) {
+        return true;
+      }
+      int localY = y - this.minY;
+      if (localY < 0 || localY >= this.height) {
+        return true;
+      }
+      int lx = x & 15;
+      int lz = z & 15;
+      int w = lz >>> 2;
+      int bit = ((lz & 3) << 4) | lx;
+      return ((this.keep[localY][w] >>> bit) & 1L) != 0L;
+    }
+  }
+}

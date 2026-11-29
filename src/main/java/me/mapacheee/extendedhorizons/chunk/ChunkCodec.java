@@ -8,6 +8,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.PooledByteBufAllocator;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
@@ -19,6 +20,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -53,25 +55,60 @@ final class ChunkCodec {
   private ChunkCodec() {
   }
 
-  static ChunkData loaded(ServerLevel level, LevelChunk chunk, ChunkMask mask, boolean updates) {
+  static ChunkData loaded(ServerLevel level, LevelChunk chunk, ChunkMask mask, boolean surfaceShell, boolean updates) {
     if (!chunk.isLightCorrect()) {
       return null;
     }
     var lightEngine = level.getChunkSource().getLightEngine();
-    if (mask != null) {
+    boolean applyShell = surfaceShell && ChunkShell.supported(level);
+    if (mask != null || applyShell) {
       var sections = chunk.getSections().clone();
-      mask.apply(level, sections);
+      var pos = chunk.getPos();
+      int chunkX = PacketAccess.x(pos);
+      int chunkZ = PacketAccess.z(pos);
+      ChunkShell.Result shellResult = ChunkShell.Result.NONE;
+      DataLayer[] skyLight = null;
+      DataLayer[] blockLight = null;
+      if (applyShell) {
+        int count = sections.length;
+        int minSection = level.getMinSectionY();
+        skyLight = new DataLayer[count + 2];
+        blockLight = new DataLayer[count + 2];
+        var skyListener = level.dimensionType().hasSkyLight() ? lightEngine.getLayerListener(LightLayer.SKY) : null;
+        var blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
+        for (int i = -1; i <= count; i++) {
+          SectionPos sectionPos = SectionPos.of(chunkX, minSection + i, chunkZ);
+          if (skyListener != null) {
+            skyLight[i + 1] = skyListener.getDataLayerData(sectionPos);
+          }
+          blockLight[i + 1] = blockListener.getDataLayerData(sectionPos);
+        }
+        shellResult = ChunkShell.apply(level, sections, skyLight, blockLight);
+      }
+      if (mask != null) {
+        mask.apply(level, sections);
+      }
+      ChunkShell.Result finalShell = shellResult;
       var entities = chunk.getBlockEntities().values().stream().filter(entity -> {
-        var state = chunk.getBlockState(entity.getBlockPos());
-        return !mask.test(state, entity.getBlockPos().getY()) && entity.isValidBlockState(state);
+        var blockPos = entity.getBlockPos();
+        if (!finalShell.keepBlock(blockPos.getX(), blockPos.getY(), blockPos.getZ())) {
+          return false;
+        }
+        var state = chunk.getBlockState(blockPos);
+        return (mask == null || !mask.test(state, blockPos.getY())) && entity.isValidBlockState(state);
       }).toList();
       Map<Heightmap.Types, long[]> heights = new EnumMap<>(Heightmap.Types.class);
       for (var entry : chunk.getHeightmaps()) {
         heights.put(entry.getKey(), entry.getValue().getRawData());
       }
-      var pos = chunk.getPos();
+      if (applyShell) {
+        DataLayer[] finalSky = skyLight;
+        DataLayer[] finalBlock = blockLight;
+        return encode(level, chunkX, chunkZ, sections, heights, entities,
+          output -> writeLight(output, finalSky, finalBlock), updates);
+      }
       var light = new ClientboundLightUpdatePacketData(pos, lightEngine, null, null);
-      return encode(level, PacketAccess.x(pos), PacketAccess.z(pos), sections, heights, entities,
+      return encode(level, chunkX, chunkZ, sections, heights, entities,
         output -> LightPacketAccess.write(output, light), updates);
     }
     var packet = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, false);
@@ -102,7 +139,7 @@ final class ChunkCodec {
     }
   }
 
-  static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, ChunkMask mask, boolean updates) {
+  static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, ChunkMask mask, boolean surfaceShell, boolean updates) {
     int version = tag.getIntOr("DataVersion", -1);
     int currentVersion = SharedConstants.getCurrentVersion().dataVersion().version();
     if (version < 0 || version > currentVersion) {
@@ -148,10 +185,11 @@ final class ChunkCodec {
         sections[i] = empty;
       }
     }
+    ChunkShell.Result shellResult = surfaceShell ? ChunkShell.apply(level, sections, skyLight, blockLight) : ChunkShell.Result.NONE;
     if (mask != null) {
       mask.apply(level, sections);
     }
-    ChunkData chunk = encode(level, x, z, sections, data.heightmaps(), diskBlockEntities(level, data, sections),
+    ChunkData chunk = encode(level, x, z, sections, data.heightmaps(), diskBlockEntities(level, data, sections, shellResult),
       output -> writeLight(output, skyLight, blockLight), updates);
     return new DiskResult(chunk, chunk == null ? DiskIssue.SIZE : null);
   }
@@ -256,13 +294,17 @@ final class ChunkCodec {
     });
   }
 
-  private static List<BlockEntity> diskBlockEntities(ServerLevel level, SerializableChunkData data, LevelChunkSection[] sections) {
+  private static List<BlockEntity> diskBlockEntities(ServerLevel level, SerializableChunkData data,
+    LevelChunkSection[] sections, ChunkShell.Result shellResult) {
     List<BlockEntity> entities = new ArrayList<>();
     for (CompoundTag tag : data.blockEntities()) {
       BlockPos pos = BlockEntity.getPosFromTag(data.chunkPos(), tag);
       int sectionIndex = (pos.getY() >> 4) - level.getMinSectionY();
       if (sectionIndex < 0 || sectionIndex >= sections.length
         || (pos.getX() >> 4) != PacketAccess.x(data.chunkPos()) || (pos.getZ() >> 4) != PacketAccess.z(data.chunkPos())) {
+        continue;
+      }
+      if (!shellResult.keepBlock(pos.getX(), pos.getY(), pos.getZ())) {
         continue;
       }
       var state = sections[sectionIndex].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);

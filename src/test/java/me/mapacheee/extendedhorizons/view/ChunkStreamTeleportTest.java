@@ -24,7 +24,7 @@ class ChunkStreamTeleportTest {
   @Test
   void recoversAfterAnInterruptedTeleportAndALateCenterWhileStandingStill() {
     Config settings = new Config(32, null, null, null, null, null, null, null, null, false, false,
-      null, null, null, null, null);
+      null, null, null, null, null, null);
     long destination = PacketAccess.chunkKey(120, -80);
     var stream = new ChunkStream(null, settings, new ViewMetrics(), new SendBudget(settings.globalBytesPerSecond()),
       new CompressionCache(1024), LongOpenHashSet.of(destination), false);

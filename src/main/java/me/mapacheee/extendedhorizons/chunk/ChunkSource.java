@@ -51,6 +51,7 @@ public final class ChunkSource implements AutoCloseable {
   private final Map<Key, ChunkData.Revision> revisions;
   private final Cache<ChunkData.Signature, ChunkData> updateBaselines;
   private final Set<Block> hiddenBlocks;
+  private final boolean surfaceShell;
   private final Map<ServerLevel, ChunkMask> masks = new ConcurrentHashMap<>();
   private final LongAdder hits = new LongAdder();
   private final LongAdder shared = new LongAdder();
@@ -64,18 +65,22 @@ public final class ChunkSource implements AutoCloseable {
   private long cacheBytes;
   private volatile boolean closed;
 
-  public ChunkSource(Plugin plugin, int workerCount, long maxCacheBytes, long ttlMillis, int maxInFlight,
-    boolean updates, Config.AntiXray antiXray) {
+  public ChunkSource(Plugin plugin, Config settings) {
     this.plugin = plugin;
-    this.maxCacheBytes = maxCacheBytes;
-    this.ttlNanos = TimeUnit.MILLISECONDS.toNanos(ttlMillis);
+    int workerCount = settings.workers();
+    int maxInFlight = settings.globalInFlight();
+    boolean updates = settings.chunkUpdates().enabled();
+    Config.AntiXray antiXray = settings.antiXray();
+    this.maxCacheBytes = settings.cacheBytes();
+    this.ttlNanos = TimeUnit.MILLISECONDS.toNanos(settings.cacheTtlMillis());
     this.hiddenBlocks = antiXray.enabled() ? antiXray.blocks() : Set.of();
+    this.surfaceShell = settings.culling().surfaceShell().enabled();
     this.permits = new Semaphore(maxInFlight);
     for (var issue : ChunkCodec.DiskIssue.values()) {
       this.diskIssues.put(issue, new LongAdder());
     }
     this.revisions = updates ? new MapMaker().weakValues().makeMap() : null;
-    this.updateBaselines = updates ? CacheBuilder.newBuilder().concurrencyLevel(1).maximumWeight(maxCacheBytes)
+    this.updateBaselines = updates ? CacheBuilder.newBuilder().concurrencyLevel(1).maximumWeight(this.maxCacheBytes)
       .weigher((ChunkData.Signature signature, ChunkData data) -> data.bytes() + 1024).build() : null;
     AtomicInteger sequence = new AtomicInteger();
     this.workers = new ThreadPoolExecutor(workerCount, workerCount, 0, TimeUnit.MILLISECONDS,
@@ -280,7 +285,7 @@ public final class ChunkSource implements AutoCloseable {
         this.readDisk(level, job);
       } else {
         this.captures.increment();
-        ChunkData data = ChunkCodec.loaded(level, chunk, this.mask(level), this.revisions != null);
+        ChunkData data = ChunkCodec.loaded(level, chunk, this.mask(level), this.surfaceShell, this.revisions != null);
         if (job.recoveringLight && data != null) {
           this.recoveredLight.increment();
         }
@@ -314,7 +319,8 @@ public final class ChunkSource implements AutoCloseable {
                 this.finish(job, null, null);
                 return;
               }
-              var result = ChunkCodec.disk(level, job.key.x(), job.key.z(), tag, this.mask(level), this.revisions != null);
+              var result = ChunkCodec.disk(level, job.key.x(), job.key.z(), tag, this.mask(level),
+                this.surfaceShell, this.revisions != null);
               if (result.issue() != null) {
                 this.diskIssues.get(result.issue()).increment();
                 job.diskUnavailable = result.issue() != ChunkCodec.DiskIssue.LIGHT;

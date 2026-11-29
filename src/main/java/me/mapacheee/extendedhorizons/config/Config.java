@@ -29,7 +29,8 @@ public record Config(
   @Setting("distance-permissions") DistancePermissions distancePermissions,
   @Setting("far-players") @OptionalNode FarPlayers farPlayers,
   @Setting("chunk-updates") ChunkUpdates chunkUpdates,
-  @Setting("anti-xray") AntiXray antiXray
+  @Setting("anti-xray") AntiXray antiXray,
+  @Setting("culling") @OptionalNode Culling culling
 ) {
 
   public Config {
@@ -49,6 +50,40 @@ public record Config(
     farPlayers = farPlayers == null ? new FarPlayers(null, null, null, null, null) : farPlayers;
     chunkUpdates = chunkUpdates == null ? new ChunkUpdates(null, null) : chunkUpdates;
     antiXray = antiXray == null ? new AntiXray(null, null) : antiXray;
+    culling = culling == null ? new Culling(null, null) : culling;
+  }
+
+  @ConfigSerializable
+  public record Culling(
+    @Setting("surface-shell") @OptionalNode SurfaceShell surfaceShell,
+    @Setting("underground-throttle") @OptionalNode UndergroundThrottle undergroundThrottle
+  ) {
+
+    public Culling {
+      surfaceShell = surfaceShell == null ? new SurfaceShell(null) : surfaceShell;
+      undergroundThrottle = undergroundThrottle == null ? new UndergroundThrottle(null, null) : undergroundThrottle;
+    }
+  }
+
+  @ConfigSerializable
+  public record SurfaceShell(Boolean enabled) {
+
+    public SurfaceShell {
+      enabled = enabled == null || enabled;
+    }
+  }
+
+  @ConfigSerializable
+  public record UndergroundThrottle(Boolean enabled, @Setting("delay-seconds") Integer delaySeconds) {
+
+    public UndergroundThrottle {
+      enabled = enabled == null || enabled;
+      delaySeconds = bounded("culling.underground-throttle.delay-seconds", delaySeconds, 5, 1, 60);
+    }
+
+    public long delayNanos() {
+      return this.delaySeconds * 1_000_000_000L;
+    }
   }
 
   @ConfigSerializable

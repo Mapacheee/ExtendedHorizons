@@ -29,6 +29,13 @@ chunk-updates:
   enabled: true
   worldedit: false
 
+culling:
+  surface-shell:
+    enabled: true
+  underground-throttle:
+    enabled: true
+    delay-seconds: 5
+
 anti-xray:
   enabled: false
   hidden-blocks:

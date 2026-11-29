@@ -72,9 +72,7 @@ public final class ViewService implements ExtendedHorizonsApi {
     }
     this.budget = new SendBudget(this.settings.globalBytesPerSecond());
     this.compression = new CompressionCache(this.settings.cacheBytes() / 4);
-    this.source = new ChunkSource(this.plugin, this.settings.workers(), this.settings.cacheBytes(),
-      this.settings.cacheTtlMillis(), this.settings.globalInFlight(), this.settings.chunkUpdates().enabled(),
-      this.settings.antiXray());
+    this.source = new ChunkSource(this.plugin, this.settings);
     if (this.settings.antiXray().enabled() && this.settings.antiXray().hiddenBlocks().isEmpty()) {
       this.plugin.getSLF4JLogger().warn("ExtendedHorizons Anti-Xray has no additional hidden blocks configured.");
     }
