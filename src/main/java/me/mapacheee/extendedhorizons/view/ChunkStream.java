@@ -559,10 +559,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       long key = this.plan.first();
       int x = ChunkPos.getX(key);
       int z = ChunkPos.getZ(key);
-      int dx = x - this.view.x();
-      int dz = z - this.view.z();
-      int nativeDistance = this.view.nativeDistance();
-      boolean nativeRange = dx * dx + dz * dz <= nativeDistance * nativeDistance;
+      boolean nativeRange = inNativeRange(this.view, x, z);
       if (!this.desired(key) || this.nativeChunks.contains(key) || this.pending.contains(key)
         || (!this.needsFullChunk.contains(key) && (this.extended.contains(key) || nativeRange))
         || this.retries.containsKey(key)) {
@@ -788,6 +785,13 @@ final class ChunkStream extends ChannelDuplexHandler {
         this.context.write(extra);
       });
     }
+  }
+
+  static boolean inNativeRange(ViewSnapshot view, int x, int z) {
+    int nativeDistance = view.nativeDistance();
+    return Math.abs(x - view.x()) <= nativeDistance + 1
+      && Math.abs(z - view.z()) <= nativeDistance + 1
+      && ChunkTrackingView.isWithinDistance(view.x(), view.z(), nativeDistance, x, z, true);
   }
 
   private boolean desired(long key) {

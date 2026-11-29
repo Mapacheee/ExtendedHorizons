@@ -70,9 +70,7 @@ class ChunkPlanTest {
   }
 
   private static boolean extended(ViewSnapshot view, int x, int z) {
-    int dx = x - view.x();
-    int dz = z - view.z();
-    return dx * dx + dz * dz > view.nativeDistance() * view.nativeDistance()
+    return !ChunkStream.inNativeRange(view, x, z)
       && ChunkTrackingView.isWithinDistance(view.x(), view.z(), view.distance(), x, z, false);
   }
 }
