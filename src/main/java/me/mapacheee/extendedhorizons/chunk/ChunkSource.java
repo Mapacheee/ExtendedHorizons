@@ -52,6 +52,7 @@ public final class ChunkSource implements AutoCloseable {
   private final Cache<ChunkData.Signature, ChunkData> updateBaselines;
   private final Set<Block> hiddenBlocks;
   private final boolean surfaceShell;
+  private final boolean stripNonRenderedContainers;
   private final Map<ServerLevel, ChunkMask> masks = new ConcurrentHashMap<>();
   private final LongAdder hits = new LongAdder();
   private final LongAdder shared = new LongAdder();
@@ -75,6 +76,7 @@ public final class ChunkSource implements AutoCloseable {
     this.ttlNanos = TimeUnit.MILLISECONDS.toNanos(settings.cacheTtlMillis());
     this.hiddenBlocks = antiXray.enabled() ? antiXray.blocks() : Set.of();
     this.surfaceShell = settings.culling().surfaceShell().enabled();
+    this.stripNonRenderedContainers = this.surfaceShell && settings.culling().surfaceShell().stripNonRenderedContainers();
     this.permits = new Semaphore(maxInFlight);
     for (var issue : ChunkCodec.DiskIssue.values()) {
       this.diskIssues.put(issue, new LongAdder());
@@ -285,11 +287,39 @@ public final class ChunkSource implements AutoCloseable {
         this.readDisk(level, job);
       } else {
         this.captures.increment();
-        ChunkData data = ChunkCodec.loaded(level, chunk, this.mask(level), this.surfaceShell, this.revisions != null);
-        if (job.recoveringLight && data != null) {
-          this.recoveredLight.increment();
+        ChunkMask mask = this.mask(level);
+        if (!ChunkCodec.needsAsyncEncode(level, mask, this.surfaceShell)) {
+          ChunkData data = ChunkCodec.loadedDirect(level, chunk, this.revisions != null);
+          if (job.recoveringLight && data != null) {
+            this.recoveredLight.increment();
+          }
+          this.finish(job, data, null);
+          return;
         }
-        this.finish(job, data, null);
+        ChunkCodec.LoadedSnapshot snapshot = ChunkCodec.captureLoaded(level, chunk, mask, this.stripNonRenderedContainers);
+        if (snapshot == null) {
+          this.finish(job, null, null);
+          return;
+        }
+        try {
+          this.workers.execute(() -> {
+            try {
+              if (this.closed || job.invalidated) {
+                this.finish(job, null, null);
+                return;
+              }
+              ChunkData data = ChunkCodec.encodeLoaded(level, snapshot, mask, this.surfaceShell, this.revisions != null);
+              if (job.recoveringLight && data != null) {
+                this.recoveredLight.increment();
+              }
+              this.finish(job, data, null);
+            } catch (RuntimeException | LinkageError exception) {
+              this.finish(job, null, exception);
+            }
+          });
+        } catch (RejectedExecutionException exception) {
+          this.finish(job, null, this.closed ? null : exception);
+        }
       }
     } catch (RuntimeException | LinkageError exception) {
       this.finish(job, null, exception);
@@ -320,7 +350,7 @@ public final class ChunkSource implements AutoCloseable {
                 return;
               }
               var result = ChunkCodec.disk(level, job.key.x(), job.key.z(), tag, this.mask(level),
-                this.surfaceShell, this.revisions != null);
+                this.surfaceShell, this.stripNonRenderedContainers, this.revisions != null);
               if (result.issue() != null) {
                 this.diskIssues.get(result.issue()).increment();
                 job.diskUnavailable = result.issue() != ChunkCodec.DiskIssue.LIGHT;

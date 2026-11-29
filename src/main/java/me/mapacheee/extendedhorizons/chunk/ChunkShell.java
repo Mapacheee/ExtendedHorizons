@@ -1,13 +1,21 @@
 package me.mapacheee.extendedhorizons.chunk;
 
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.GlobalPalette;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
+
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
  * Lossless 3D exterior shell extraction for distant chunks.
@@ -30,12 +38,45 @@ final class ChunkShell {
     0xFFFF_8001_8001_8001L
   };
   private static final ThreadLocal<int[]> INDICES = ThreadLocal.withInitial(() -> new int[4096]);
+  private static final List<String> NON_RENDERED_CONTAINER_IDS = List.of(
+    "barrel",
+    "furnace",
+    "blast_furnace",
+    "smoker",
+    "hopper",
+    "dispenser",
+    "dropper",
+    "crafter",
+    "brewing_stand"
+  );
+  private static volatile Set<BlockEntityType<?>> nonRenderedContainers;
 
   private ChunkShell() {
   }
 
   static boolean supported(ServerLevel level) {
     return !level.dimensionType().hasCeiling() && level.dimension() != Level.NETHER;
+  }
+
+  /**
+   * Returns true for container BlockEntity types whose visual appearance is rendered purely by
+   * their BlockState model (no client BlockEntityRenderer), so omitting the BlockEntity record
+   * from distant chunk packets has zero visual effect even under zoom.
+   */
+  static boolean isNonRenderedContainer(BlockEntityType<?> type) {
+    Set<BlockEntityType<?>> types = nonRenderedContainers;
+    if (types == null) {
+      Set<BlockEntityType<?>> resolved = new HashSet<>();
+      for (String path : NON_RENDERED_CONTAINER_IDS) {
+        Identifier id = Identifier.tryParse("minecraft:" + path);
+        if (id != null) {
+          BuiltInRegistries.BLOCK_ENTITY_TYPE.getOptional(id).ifPresent(resolved::add);
+        }
+      }
+      types = Set.copyOf(resolved);
+      nonRenderedContainers = types;
+    }
+    return types.contains(type);
   }
 
   static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight, DataLayer[] blockLight) {
@@ -234,6 +275,12 @@ final class ChunkShell {
     long[][] keep, int baseY, BlockState filler) {
     LevelChunkSection result = new LevelChunkSection(level.palettedContainerFactory().createForBlockStates(),
       source.getBiomes().copy());
+    PalettedContainer<BlockState> sourceStates = source.getStates();
+    if (!(sourceStates.data.palette() instanceof GlobalPalette<?>)) {
+      remapKeepMask(sourceStates, result.getStates(), keep, baseY, filler);
+      result.recalcBlockCounts();
+      return result;
+    }
     for (int ly = 0; ly < 16; ly++) {
       long[] layerKeep = keep[baseY + ly];
       for (int z = 0; z < 16; z++) {
@@ -245,6 +292,61 @@ final class ChunkShell {
       }
     }
     return result;
+  }
+
+  private static void remapKeepMask(PalettedContainer<BlockState> source, PalettedContainer<BlockState> target,
+    long[][] keep, int baseY, BlockState filler) {
+    var data = source.data;
+    var palette = data.palette();
+    int[] indices = INDICES.get();
+    data.storage().unpack(indices);
+    int[] remap = new int[palette.getSize()];
+    Arrays.fill(remap, -1);
+    int fillerSlot = -1;
+    int size = 0;
+
+    for (int ly = 0; ly < 16; ly++) {
+      long[] layerKeep = keep[baseY + ly];
+      int yOffset = ly << 8;
+      for (int z = 0; z < 16; z++) {
+        long rowMask = (layerKeep[z >>> 2] >>> ((z & 3) << 4)) & 0xFFFFL;
+        int rowOffset = yOffset | (z << 4);
+        for (int x = 0; x < 16; x++) {
+          int idx = rowOffset | x;
+          if (((rowMask >>> x) & 1L) != 0L) {
+            int oldId = indices[idx];
+            if (remap[oldId] == -1) {
+              target.getAndSetUnchecked(size & 15, size >> 8, (size >> 4) & 15, palette.valueFor(oldId));
+              remap[oldId] = size++;
+            }
+          } else if (fillerSlot == -1) {
+            target.getAndSetUnchecked(size & 15, size >> 8, (size >> 4) & 15, filler);
+            fillerSlot = size++;
+          }
+        }
+      }
+    }
+
+    var storage = target.data.storage();
+    for (int id = 0; id < remap.length; id++) {
+      if (remap[id] >= 0) {
+        remap[id] = storage.get(remap[id]);
+      }
+    }
+    int fillerId = fillerSlot >= 0 ? storage.get(fillerSlot) : 0;
+
+    for (int ly = 0; ly < 16; ly++) {
+      long[] layerKeep = keep[baseY + ly];
+      int yOffset = ly << 8;
+      for (int z = 0; z < 16; z++) {
+        long rowMask = (layerKeep[z >>> 2] >>> ((z & 3) << 4)) & 0xFFFFL;
+        int rowOffset = yOffset | (z << 4);
+        for (int x = 0; x < 16; x++) {
+          int idx = rowOffset | x;
+          storage.set(idx, ((rowMask >>> x) & 1L) != 0L ? remap[indices[idx]] : fillerId);
+        }
+      }
+    }
   }
 
   /**

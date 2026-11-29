@@ -32,6 +32,7 @@ chunk-updates:
 culling:
   surface-shell:
     enabled: true
+    strip-non-rendered-containers: true
   underground-throttle:
     enabled: true
     delay-seconds: 5

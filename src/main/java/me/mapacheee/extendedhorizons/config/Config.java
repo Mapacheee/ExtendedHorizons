@@ -60,16 +60,20 @@ public record Config(
   ) {
 
     public Culling {
-      surfaceShell = surfaceShell == null ? new SurfaceShell(null) : surfaceShell;
+      surfaceShell = surfaceShell == null ? new SurfaceShell(null, null) : surfaceShell;
       undergroundThrottle = undergroundThrottle == null ? new UndergroundThrottle(null, null) : undergroundThrottle;
     }
   }
 
   @ConfigSerializable
-  public record SurfaceShell(Boolean enabled) {
+  public record SurfaceShell(
+    Boolean enabled,
+    @Setting("strip-non-rendered-containers") @OptionalNode Boolean stripNonRenderedContainers
+  ) {
 
     public SurfaceShell {
       enabled = enabled == null || enabled;
+      stripNonRenderedContainers = stripNonRenderedContainers == null || stripNonRenderedContainers;
     }
   }
 

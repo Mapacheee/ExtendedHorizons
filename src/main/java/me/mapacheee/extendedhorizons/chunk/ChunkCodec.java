@@ -15,13 +15,13 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
-import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -55,62 +55,91 @@ final class ChunkCodec {
   private ChunkCodec() {
   }
 
-  static ChunkData loaded(ServerLevel level, LevelChunk chunk, ChunkMask mask, boolean surfaceShell, boolean updates) {
+  record EntityRecord(BlockPos pos, BlockEntityType<?> type, CompoundTag updateTag) {
+  }
+
+  record LoadedSnapshot(int x, int z, LevelChunkSection[] sections, Map<Heightmap.Types, long[]> heights,
+    List<EntityRecord> entities, DataLayer[] skyLight, DataLayer[] blockLight) {
+  }
+
+  static boolean needsAsyncEncode(ServerLevel level, ChunkMask mask, boolean surfaceShell) {
+    return mask != null || (surfaceShell && ChunkShell.supported(level));
+  }
+
+  /**
+   * Captures a thread-safe immutable snapshot of a live LevelChunk on its owning region/main thread
+   * so that ChunkShell, ChunkMask, and packet encoding can run off-thread on worker threads.
+   */
+  static LoadedSnapshot captureLoaded(ServerLevel level, LevelChunk chunk, ChunkMask mask, boolean stripContainers) {
+    if (!chunk.isLightCorrect()) {
+      return null;
+    }
+    LevelChunkSection[] liveSections = chunk.getSections();
+    LevelChunkSection[] sections = new LevelChunkSection[liveSections.length];
+    for (int i = 0; i < liveSections.length; i++) {
+      sections[i] = liveSections[i].copy();
+    }
+    var pos = chunk.getPos();
+    int chunkX = PacketAccess.x(pos);
+    int chunkZ = PacketAccess.z(pos);
+    var lightEngine = level.getChunkSource().getLightEngine();
+    int minSection = level.getMinSectionY();
+    DataLayer[] skyLight = new DataLayer[sections.length + 2];
+    DataLayer[] blockLight = new DataLayer[sections.length + 2];
+    var skyListener = level.dimensionType().hasSkyLight() ? lightEngine.getLayerListener(LightLayer.SKY) : null;
+    var blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
+    for (int i = -1; i <= sections.length; i++) {
+      SectionPos sectionPos = SectionPos.of(chunkX, minSection + i, chunkZ);
+      if (skyListener != null) {
+        DataLayer sky = skyListener.getDataLayerData(sectionPos);
+        skyLight[i + 1] = sky == null ? null : sky.copy();
+      }
+      DataLayer block = blockListener.getDataLayerData(sectionPos);
+      blockLight[i + 1] = block == null ? null : block.copy();
+    }
+    List<EntityRecord> entities = new ArrayList<>();
+    for (BlockEntity entity : chunk.getBlockEntities().values()) {
+      if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
+        continue;
+      }
+      BlockPos blockPos = entity.getBlockPos();
+      var state = chunk.getBlockState(blockPos);
+      if ((mask != null && mask.test(state, blockPos.getY())) || !entity.isValidBlockState(state)) {
+        continue;
+      }
+      CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
+      entities.add(new EntityRecord(blockPos.immutable(), entity.getType(), update.isEmpty() ? null : update.copy()));
+    }
+    Map<Heightmap.Types, long[]> heights = new EnumMap<>(Heightmap.Types.class);
+    for (var entry : chunk.getHeightmaps()) {
+      heights.put(entry.getKey(), entry.getValue().getRawData().clone());
+    }
+    return new LoadedSnapshot(chunkX, chunkZ, sections, heights, entities, skyLight, blockLight);
+  }
+
+  static ChunkData encodeLoaded(ServerLevel level, LoadedSnapshot snapshot, ChunkMask mask,
+    boolean surfaceShell, boolean updates) {
+    ChunkShell.Result shellResult = surfaceShell
+      ? ChunkShell.apply(level, snapshot.sections(), snapshot.skyLight(), snapshot.blockLight())
+      : ChunkShell.Result.NONE;
+    if (mask != null) {
+      mask.apply(level, snapshot.sections());
+    }
+    List<EntityRecord> entities = snapshot.entities();
+    if (shellResult != ChunkShell.Result.NONE && !entities.isEmpty()) {
+      entities = entities.stream()
+        .filter(entity -> shellResult.keepBlock(entity.pos().getX(), entity.pos().getY(), entity.pos().getZ()))
+        .toList();
+    }
+    return encode(level, snapshot.x(), snapshot.z(), snapshot.sections(), snapshot.heights(), entities,
+      output -> writeLight(output, snapshot.skyLight(), snapshot.blockLight()), updates);
+  }
+
+  static ChunkData loadedDirect(ServerLevel level, LevelChunk chunk, boolean updates) {
     if (!chunk.isLightCorrect()) {
       return null;
     }
     var lightEngine = level.getChunkSource().getLightEngine();
-    boolean applyShell = surfaceShell && ChunkShell.supported(level);
-    if (mask != null || applyShell) {
-      var sections = chunk.getSections().clone();
-      var pos = chunk.getPos();
-      int chunkX = PacketAccess.x(pos);
-      int chunkZ = PacketAccess.z(pos);
-      ChunkShell.Result shellResult = ChunkShell.Result.NONE;
-      DataLayer[] skyLight = null;
-      DataLayer[] blockLight = null;
-      if (applyShell) {
-        int count = sections.length;
-        int minSection = level.getMinSectionY();
-        skyLight = new DataLayer[count + 2];
-        blockLight = new DataLayer[count + 2];
-        var skyListener = level.dimensionType().hasSkyLight() ? lightEngine.getLayerListener(LightLayer.SKY) : null;
-        var blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
-        for (int i = -1; i <= count; i++) {
-          SectionPos sectionPos = SectionPos.of(chunkX, minSection + i, chunkZ);
-          if (skyListener != null) {
-            skyLight[i + 1] = skyListener.getDataLayerData(sectionPos);
-          }
-          blockLight[i + 1] = blockListener.getDataLayerData(sectionPos);
-        }
-        shellResult = ChunkShell.apply(level, sections, skyLight, blockLight);
-      }
-      if (mask != null) {
-        mask.apply(level, sections);
-      }
-      ChunkShell.Result finalShell = shellResult;
-      var entities = chunk.getBlockEntities().values().stream().filter(entity -> {
-        var blockPos = entity.getBlockPos();
-        if (!finalShell.keepBlock(blockPos.getX(), blockPos.getY(), blockPos.getZ())) {
-          return false;
-        }
-        var state = chunk.getBlockState(blockPos);
-        return (mask == null || !mask.test(state, blockPos.getY())) && entity.isValidBlockState(state);
-      }).toList();
-      Map<Heightmap.Types, long[]> heights = new EnumMap<>(Heightmap.Types.class);
-      for (var entry : chunk.getHeightmaps()) {
-        heights.put(entry.getKey(), entry.getValue().getRawData());
-      }
-      if (applyShell) {
-        DataLayer[] finalSky = skyLight;
-        DataLayer[] finalBlock = blockLight;
-        return encode(level, chunkX, chunkZ, sections, heights, entities,
-          output -> writeLight(output, finalSky, finalBlock), updates);
-      }
-      var light = new ClientboundLightUpdatePacketData(pos, lightEngine, null, null);
-      return encode(level, chunkX, chunkZ, sections, heights, entities,
-        output -> LightPacketAccess.write(output, light), updates);
-    }
     var packet = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, false);
     ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(4096, updates ? MAX_PACKET_BYTES * 2 : MAX_PACKET_BYTES);
     try {
@@ -139,7 +168,8 @@ final class ChunkCodec {
     }
   }
 
-  static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, ChunkMask mask, boolean surfaceShell, boolean updates) {
+  static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, ChunkMask mask,
+    boolean surfaceShell, boolean stripContainers, boolean updates) {
     int version = tag.getIntOr("DataVersion", -1);
     int currentVersion = SharedConstants.getCurrentVersion().dataVersion().version();
     if (version < 0 || version > currentVersion) {
@@ -189,7 +219,8 @@ final class ChunkCodec {
     if (mask != null) {
       mask.apply(level, sections);
     }
-    ChunkData chunk = encode(level, x, z, sections, data.heightmaps(), diskBlockEntities(level, data, sections, shellResult),
+    List<EntityRecord> entities = diskBlockEntities(level, data, sections, shellResult, stripContainers);
+    ChunkData chunk = encode(level, x, z, sections, data.heightmaps(), entities,
       output -> writeLight(output, skyLight, blockLight), updates);
     return new DiskResult(chunk, chunk == null ? DiskIssue.SIZE : null);
   }
@@ -202,7 +233,7 @@ final class ChunkCodec {
   }
 
   private static ChunkData encode(ServerLevel level, int x, int z, LevelChunkSection[] sections,
-    Map<Heightmap.Types, long[]> heights, List<BlockEntity> entities, Consumer<RegistryFriendlyByteBuf> writeLight, boolean updates) {
+    Map<Heightmap.Types, long[]> heights, List<EntityRecord> entities, Consumer<RegistryFriendlyByteBuf> writeLight, boolean updates) {
     int sectionBytes = 0;
     for (LevelChunkSection section : sections) {
       sectionBytes += section.getSerializedSize();
@@ -220,7 +251,7 @@ final class ChunkCodec {
       for (int i = 0; i < sections.length; i++) {
         sections[i].write(output, null, i);
       }
-      writeBlockEntities(output, level, entities);
+      writeBlockEntities(output, entities);
       int lightStart = output.writerIndex();
       writeLight.accept(output);
       int bytes = buffer.readableBytes();
@@ -294,9 +325,9 @@ final class ChunkCodec {
     });
   }
 
-  private static List<BlockEntity> diskBlockEntities(ServerLevel level, SerializableChunkData data,
-    LevelChunkSection[] sections, ChunkShell.Result shellResult) {
-    List<BlockEntity> entities = new ArrayList<>();
+  private static List<EntityRecord> diskBlockEntities(ServerLevel level, SerializableChunkData data,
+    LevelChunkSection[] sections, ChunkShell.Result shellResult, boolean stripContainers) {
+    List<EntityRecord> entities = new ArrayList<>();
     for (CompoundTag tag : data.blockEntities()) {
       BlockPos pos = BlockEntity.getPosFromTag(data.chunkPos(), tag);
       int sectionIndex = (pos.getY() >> 4) - level.getMinSectionY();
@@ -313,21 +344,24 @@ final class ChunkCodec {
       }
       BlockEntity entity = BlockEntity.loadStatic(pos, state, tag, level.registryAccess());
       if (entity != null && entity.isValidBlockState(state)) {
-        entities.add(entity);
+        if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
+          continue;
+        }
+        CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
+        entities.add(new EntityRecord(pos.immutable(), entity.getType(), update.isEmpty() ? null : update));
       }
     }
     return entities;
   }
 
-  private static void writeBlockEntities(RegistryFriendlyByteBuf output, ServerLevel level, List<BlockEntity> entities) {
+  private static void writeBlockEntities(RegistryFriendlyByteBuf output, List<EntityRecord> entities) {
     output.writeVarInt(entities.size());
-    for (BlockEntity entity : entities) {
-      BlockPos pos = entity.getBlockPos();
+    for (EntityRecord entity : entities) {
+      BlockPos pos = entity.pos();
       output.writeByte(((pos.getX() & 15) << 4) | (pos.getZ() & 15));
       output.writeShort(pos.getY());
-      ByteBufCodecs.registry(Registries.BLOCK_ENTITY_TYPE).encode(output, entity.getType());
-      CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
-      ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(output, update.isEmpty() ? Optional.empty() : Optional.of(update));
+      ByteBufCodecs.registry(Registries.BLOCK_ENTITY_TYPE).encode(output, entity.type());
+      ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(output, Optional.ofNullable(entity.updateTag()));
     }
   }
 
