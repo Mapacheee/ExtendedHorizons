@@ -44,6 +44,11 @@ final class ChunkCodec {
 
   private static final int MAX_PACKET_BYTES = 8 * 1024 * 1024;
   private static final String STARLIGHT_VERSION_TAG = "starlight.light_version";
+  private static final int STARLIGHT_STATE_NULL = 0;
+  private static final int STARLIGHT_STATE_UNINIT = 1;
+  private static final int STARLIGHT_STATE_INIT = 2;
+  private static final int STARLIGHT_STATE_HIDDEN = 3;
+  private static final DataLayer EMPTY_LIGHT = new DataLayer();
   private static final ThreadLocal<MessageDigest> DIGEST = ThreadLocal.withInitial(() -> {
     try {
       return MessageDigest.getInstance("SHA-256");
@@ -92,10 +97,10 @@ final class ChunkCodec {
       SectionPos sectionPos = SectionPos.of(chunkX, minSection + i, chunkZ);
       if (skyListener != null) {
         DataLayer sky = skyListener.getDataLayerData(sectionPos);
-        skyLight[i + 1] = sky == null ? null : sky.copy();
+        skyLight[i + 1] = sky == null ? null : (sky.isEmpty() ? EMPTY_LIGHT : sky.copy());
       }
       DataLayer block = blockListener.getDataLayerData(sectionPos);
-      blockLight[i + 1] = block == null ? null : block.copy();
+      blockLight[i + 1] = block == null ? null : (block.isEmpty() ? EMPTY_LIGHT : block.copy());
     }
     List<EntityRecord> entities = new ArrayList<>();
     for (BlockEntity entity : chunk.getBlockEntities().values()) {
@@ -112,7 +117,9 @@ final class ChunkCodec {
     }
     Map<Heightmap.Types, long[]> heights = new EnumMap<>(Heightmap.Types.class);
     for (var entry : chunk.getHeightmaps()) {
-      heights.put(entry.getKey(), entry.getValue().getRawData().clone());
+      if (entry.getKey().sendToClient()) {
+        heights.put(entry.getKey(), entry.getValue().getRawData().clone());
+      }
     }
     return new LoadedSnapshot(chunkX, chunkZ, sections, heights, entities, skyLight, blockLight);
   }
@@ -209,9 +216,12 @@ final class ChunkCodec {
         }
       }
     }
-    LevelChunkSection empty = new LevelChunkSection(level.palettedContainerFactory());
+    LevelChunkSection empty = null;
     for (int i = 0; i < count; i++) {
       if (sections[i] == null) {
+        if (empty == null) {
+          empty = new LevelChunkSection(level.palettedContainerFactory());
+        }
         sections[i] = empty;
       }
     }
@@ -241,7 +251,7 @@ final class ChunkCodec {
     if (sectionBytes > 2 * 1024 * 1024) {
       return null;
     }
-    ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(sectionBytes + 1024, MAX_PACKET_BYTES);
+    ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(Math.min(MAX_PACKET_BYTES, sectionBytes + 16384), MAX_PACKET_BYTES);
     try {
       RegistryFriendlyByteBuf output = new RegistryFriendlyByteBuf(buffer, level.registryAccess());
       output.writeInt(x);
@@ -286,10 +296,13 @@ final class ChunkCodec {
   }
 
   private static DataLayer light(DataLayer data, int state) {
-    if (state < 0) {
-      return null;
-    }
-    return new SWMRNibbleArray(data == null ? null : data.getData(), state).toVanillaNibble();
+    return switch (state) {
+      case STARLIGHT_STATE_NULL, STARLIGHT_STATE_HIDDEN -> null;
+      case STARLIGHT_STATE_UNINIT -> EMPTY_LIGHT;
+      case STARLIGHT_STATE_INIT -> data != null ? data
+        : new SWMRNibbleArray(null, state).toVanillaNibble();
+      default -> state < 0 ? null : new SWMRNibbleArray(data == null ? null : data.getData(), state).toVanillaNibble();
+    };
   }
 
   private static void writeHeightmaps(RegistryFriendlyByteBuf output, ServerLevel level,
@@ -336,6 +349,9 @@ final class ChunkCodec {
         continue;
       }
       if (!shellResult.keepBlock(pos.getX(), pos.getY(), pos.getZ())) {
+        continue;
+      }
+      if (stripContainers && ChunkShell.isNonRenderedContainerId(tag.getStringOr("id", ""))) {
         continue;
       }
       var state = sections[sectionIndex].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
