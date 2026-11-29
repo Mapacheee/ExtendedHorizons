@@ -1,5 +1,6 @@
 package me.mapacheee.extendedhorizons.chunk;
 
+import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
@@ -13,7 +14,6 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -38,7 +38,10 @@ final class ChunkShell {
     0xFFFF_8001_8001_8001L
   };
   private static final ThreadLocal<int[]> INDICES = ThreadLocal.withInitial(() -> new int[4096]);
-  private static final List<String> NON_RENDERED_CONTAINER_IDS = List.of(
+  // BlockEntity types whose visual appearance is rendered purely by their BlockState model
+  // (no client BlockEntityRenderer and no visual update tag), so omitting them from distant
+  // chunk packets has zero visual effect even under zoom.
+  private static final List<String> NON_RENDERED_ENTITY_IDS = List.of(
     "barrel",
     "furnace",
     "blast_furnace",
@@ -47,9 +50,21 @@ final class ChunkShell {
     "dispenser",
     "dropper",
     "crafter",
-    "brewing_stand"
+    "brewing_stand",
+    "chiseled_bookshelf",
+    "jukebox",
+    "comparator",
+    "daylight_detector",
+    "beehive",
+    "sculk_sensor",
+    "calibrated_sculk_sensor",
+    "sculk_catalyst",
+    "sculk_shrieker",
+    "creaking_heart",
+    "command_block",
+    "jigsaw"
   );
-  private static volatile Set<BlockEntityType<?>> nonRenderedContainers;
+  private static volatile Set<BlockEntityType<?>> nonRenderedEntities;
 
   private ChunkShell() {
   }
@@ -59,22 +74,23 @@ final class ChunkShell {
   }
 
   /**
-   * Returns true for container BlockEntity types whose visual appearance is rendered purely by
-   * their BlockState model (no client BlockEntityRenderer), so omitting the BlockEntity record
-   * from distant chunk packets has zero visual effect even under zoom.
+   * Returns true for BlockEntity types whose visual appearance is rendered purely by their
+   * BlockState model (no client BlockEntityRenderer), so omitting the BlockEntity record from
+   * distant chunk packets has zero visual effect even under zoom.
    */
   static boolean isNonRenderedContainer(BlockEntityType<?> type) {
-    Set<BlockEntityType<?>> types = nonRenderedContainers;
+    Set<BlockEntityType<?>> types = nonRenderedEntities;
     if (types == null) {
-      Set<BlockEntityType<?>> resolved = new HashSet<>();
-      for (String path : NON_RENDERED_CONTAINER_IDS) {
+      ReferenceOpenHashSet<BlockEntityType<?>> resolved = new ReferenceOpenHashSet<>(NON_RENDERED_ENTITY_IDS.size());
+      for (String path : NON_RENDERED_ENTITY_IDS) {
         Identifier id = Identifier.tryParse("minecraft:" + path);
         if (id != null) {
           BuiltInRegistries.BLOCK_ENTITY_TYPE.getOptional(id).ifPresent(resolved::add);
         }
       }
-      types = Set.copyOf(resolved);
-      nonRenderedContainers = types;
+      resolved.trim();
+      nonRenderedEntities = resolved;
+      types = resolved;
     }
     return types.contains(type);
   }
@@ -97,16 +113,37 @@ final class ChunkShell {
     int height = activeSections * 16;
     int minSectionY = level.getMinSectionY();
     int minY = minSectionY * 16;
+    int seamGuardMinY = Math.max(0, (level.getSeaLevel() - 16) - minY);
+
+    // Precompute whether any section strictly below s has non-empty skyLight.
+    boolean[] hasSkyBelow = new boolean[activeSections];
+    boolean seenSky = false;
+    for (int s = 0; s < activeSections; s++) {
+      hasSkyBelow[s] = seenSky;
+      if (skyLight != null && skyLight[s + 1] != null && !skyLight[s + 1].isEmpty()) {
+        seenSky = true;
+      }
+    }
+
     long[][] opaque = new long[height][4];
     long[][] seeds = new long[height][4];
 
-    for (int s = 0; s < activeSections; s++) {
+    // Scan top-down and early-stop at the first all-opaque barrier below seamGuardMinY with no skyLight below.
+    int scanFloorSection = 0;
+    for (int s = highestSection; s >= 0; s--) {
       LevelChunkSection section = sections[s];
+      DataLayer skyLayer = skyLight != null ? skyLight[s + 1] : null;
+      boolean allOpaque;
       if (section.hasOnlyAir()) {
-        seedAllLayerEdges(seeds, s * 16, skyLight != null ? skyLight[s + 1] : null);
-        continue;
+        seedAllLayerEdges(seeds, s * 16, skyLayer);
+        allOpaque = false;
+      } else {
+        allOpaque = fillOpaqueAndSeeds(section, opaque, seeds, s * 16, skyLayer);
       }
-      fillOpaqueAndSeeds(section, opaque, seeds, s * 16, skyLight != null ? skyLight[s + 1] : null);
+      if (allOpaque && s * 16 <= seamGuardMinY && !hasSkyBelow[s]) {
+        scanFloorSection = s;
+        break;
+      }
     }
 
     // Seed the top layer of the active region (above highestSection is pure air).
@@ -115,15 +152,21 @@ final class ChunkShell {
       seeds[topLayer][w] |= ~opaque[topLayer][w];
     }
 
-    long[][] exterior = floodFillExterior(opaque, seeds, height);
-    int seamGuardMinY = Math.max(0, (level.getSeaLevel() - 16) - minY);
-    long[][] keep = computeKeepMask(exterior, height, seamGuardMinY);
+    int floorY = scanFloorSection * 16;
+    long[][] exterior = floodFillExterior(opaque, seeds, floorY, height);
+    long[][] keep = computeKeepMask(exterior, floorY, height, seamGuardMinY);
 
     BlockState upperFiller = level.dimension() == Level.END ? Blocks.END_STONE.defaultBlockState() : Blocks.STONE.defaultBlockState();
     BlockState lowerFiller = level.dimension() == Level.END ? upperFiller : Blocks.DEEPSLATE.defaultBlockState();
 
     boolean[] fullyUnified = new boolean[sections.length];
-    for (int s = 0; s < activeSections; s++) {
+    for (int s = 0; s < scanFloorSection; s++) {
+      int sectionY = minSectionY + s;
+      sections[s] = singleValueSection(level, sections[s], sectionY < 0 ? lowerFiller : upperFiller);
+      fullyUnified[s] = true;
+    }
+
+    for (int s = scanFloorSection; s < activeSections; s++) {
       int baseY = s * 16;
       boolean anyKept = false;
       boolean allKept = true;
@@ -173,16 +216,19 @@ final class ChunkShell {
   }
 
   private static void seedAllLayerEdges(long[][] seeds, int baseY, DataLayer skyLayer) {
+    if (skyLayer == null || skyLayer.isEmpty()) {
+      return;
+    }
     for (int ly = 0; ly < 16; ly++) {
-      if (skyLayer == null) {
-        continue;
-      }
-      long[] seed = seeds[baseY + ly];
-      seedPerimeter(seed, skyLayer, ly);
+      seedPerimeter(seeds[baseY + ly], skyLayer, ly);
     }
   }
 
-  private static void fillOpaqueAndSeeds(LevelChunkSection section, long[][] opaque, long[][] seeds,
+  /**
+   * Populates the opaque bitboard and sky-lit perimeter seeds for one section.
+   * Returns true if every voxel in the 16x16x16 section is a full opaque occluder.
+   */
+  private static boolean fillOpaqueAndSeeds(LevelChunkSection section, long[][] opaque, long[][] seeds,
     int baseY, DataLayer skyLayer) {
     PalettedContainer<BlockState> states = section.getStates();
     var data = states.data;
@@ -190,11 +236,37 @@ final class ChunkShell {
     if (!(palette instanceof GlobalPalette<?>)) {
       int paletteSize = palette.getSize();
       boolean[] opaquePalette = new boolean[paletteSize];
+      boolean anyOpaque = false;
+      boolean anyTransparent = false;
       for (int id = 0; id < paletteSize; id++) {
-        opaquePalette[id] = isFullOccluder(palette.valueFor(id));
+        boolean occluder = isFullOccluder(palette.valueFor(id));
+        opaquePalette[id] = occluder;
+        if (occluder) {
+          anyOpaque = true;
+        } else {
+          anyTransparent = true;
+        }
+      }
+      if (!anyOpaque) {
+        // Purely transparent/non-occluding section (e.g. ocean water, leaves): skip 4096-block scan.
+        seedAllLayerEdges(seeds, baseY, skyLayer);
+        return false;
+      }
+      if (!anyTransparent) {
+        // Purely solid opaque section (e.g. underground rock + ores): skip 4096-block scan and perimeter seeds.
+        for (int ly = 0; ly < 16; ly++) {
+          long[] layerOpaque = opaque[baseY + ly];
+          layerOpaque[0] = -1L;
+          layerOpaque[1] = -1L;
+          layerOpaque[2] = -1L;
+          layerOpaque[3] = -1L;
+        }
+        return true;
       }
       int[] indices = INDICES.get();
       data.storage().unpack(indices);
+      boolean allOpaque = true;
+      boolean hasSky = skyLayer != null && !skyLayer.isEmpty();
       for (int ly = 0; ly < 16; ly++) {
         long[] layerOpaque = opaque[baseY + ly];
         int yOffset = ly << 8;
@@ -210,13 +282,18 @@ final class ChunkShell {
           }
           layerOpaque[w] |= rowBits << shiftBase;
         }
-        if (skyLayer != null) {
+        if ((layerOpaque[0] & layerOpaque[1] & layerOpaque[2] & layerOpaque[3]) != -1L) {
+          allOpaque = false;
+        }
+        if (hasSky) {
           seedPerimeter(seeds[baseY + ly], skyLayer, ly);
         }
       }
-      return;
+      return allOpaque;
     }
 
+    boolean allOpaque = true;
+    boolean hasSky = skyLayer != null && !skyLayer.isEmpty();
     for (int ly = 0; ly < 16; ly++) {
       long[] layerOpaque = opaque[baseY + ly];
       for (int z = 0; z < 16; z++) {
@@ -230,10 +307,14 @@ final class ChunkShell {
         }
         layerOpaque[w] |= rowBits << shiftBase;
       }
-      if (skyLayer != null) {
+      if ((layerOpaque[0] & layerOpaque[1] & layerOpaque[2] & layerOpaque[3]) != -1L) {
+        allOpaque = false;
+      }
+      if (hasSky) {
         seedPerimeter(seeds[baseY + ly], skyLayer, ly);
       }
     }
+    return allOpaque;
   }
 
   private static void seedPerimeter(long[] seed, DataLayer skyLayer, int ly) {
@@ -353,8 +434,12 @@ final class ChunkShell {
    * Pure 3D bitboard flood-fill for exterior space. Package-private for direct unit testing.
    */
   static long[][] floodFillExterior(long[][] opaque, long[][] seeds, int height) {
+    return floodFillExterior(opaque, seeds, 0, height);
+  }
+
+  static long[][] floodFillExterior(long[][] opaque, long[][] seeds, int floorY, int height) {
     long[][] exterior = new long[height][4];
-    for (int y = 0; y < height; y++) {
+    for (int y = floorY; y < height; y++) {
       for (int w = 0; w < 4; w++) {
         exterior[y][w] = seeds[y][w] & ~opaque[y][w];
       }
@@ -364,7 +449,7 @@ final class ChunkShell {
     while (changed) {
       changed = false;
       // Top-down pass
-      for (int y = height - 1; y >= 0; y--) {
+      for (int y = height - 1; y >= floorY; y--) {
         if (y + 1 < height) {
           changed |= mergeVertical(exterior[y], exterior[y + 1], opaque[y]);
         }
@@ -375,8 +460,8 @@ final class ChunkShell {
       }
       // Bottom-up pass
       changed = false;
-      for (int y = 0; y < height; y++) {
-        if (y > 0) {
+      for (int y = floorY; y < height; y++) {
+        if (y > floorY) {
           changed |= mergeVertical(exterior[y], exterior[y - 1], opaque[y]);
         }
         changed |= expandHorizontal(exterior[y], opaque[y]);
@@ -390,8 +475,12 @@ final class ChunkShell {
    * adjacent to exterior space, and conservative perimeter blocks above seamGuardMinY.
    */
   static long[][] computeKeepMask(long[][] exterior, int height, int seamGuardMinY) {
+    return computeKeepMask(exterior, 0, height, seamGuardMinY);
+  }
+
+  static long[][] computeKeepMask(long[][] exterior, int floorY, int height, int seamGuardMinY) {
     long[][] keep = new long[height][4];
-    for (int y = 0; y < height; y++) {
+    for (int y = floorY; y < height; y++) {
       long[] cur = exterior[y];
       long w0 = cur[0];
       long w1 = cur[1];
@@ -410,7 +499,7 @@ final class ChunkShell {
         k2 |= up[2];
         k3 |= up[3];
       }
-      if (y > 0) {
+      if (y > floorY) {
         long[] down = exterior[y - 1];
         k0 |= down[0];
         k1 |= down[1];
