@@ -6,6 +6,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
@@ -41,7 +42,10 @@ final class ChunkShell {
     0xFFFF_8001_8001_8001L
   };
   private static final ThreadLocal<int[]> INDICES = ThreadLocal.withInitial(() -> new int[4096]);
-  private static final ThreadLocal<int[]> REMAP = ThreadLocal.withInitial(() -> new int[256]);
+  private static final ThreadLocal<int[]> REMAP = ThreadLocal.withInitial(() -> new int[257]);
+  private static final ThreadLocal<int[]> FREQ = ThreadLocal.withInitial(() -> new int[257]);
+  private static final ThreadLocal<int[]> ORDER = ThreadLocal.withInitial(() -> new int[257]);
+  private static volatile byte[] occluderCache;
   private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
   // BlockEntity types whose visual appearance is rendered purely by their BlockState model
   // (no client BlockEntityRenderer and no visual update tag), so omitting them from distant
@@ -399,7 +403,30 @@ final class ChunkShell {
   }
 
   private static boolean isFullOccluder(BlockState state) {
-    return state.canOcclude() && state.isSolidRender();
+    int id = Block.BLOCK_STATE_REGISTRY.getId(state);
+    if (id < 0) {
+      return state.canOcclude() && state.isSolidRender();
+    }
+    byte[] cache = occluderCache;
+    if (cache == null || id >= cache.length) {
+      int size = Block.BLOCK_STATE_REGISTRY.size();
+      if (id >= size) {
+        return state.canOcclude() && state.isSolidRender();
+      }
+      byte[] next = new byte[size];
+      if (cache != null) {
+        System.arraycopy(cache, 0, next, 0, Math.min(cache.length, size));
+      }
+      occluderCache = next;
+      cache = next;
+    }
+    byte cached = cache[id];
+    if (cached != 0) {
+      return cached == 2;
+    }
+    boolean occluder = state.canOcclude() && state.isSolidRender();
+    cache[id] = (byte) (occluder ? 2 : 1);
+    return occluder;
   }
 
   private static boolean isPerimeterOpaque(long[] layerOpaque) {
@@ -425,14 +452,15 @@ final class ChunkShell {
 
   private static LevelChunkSection applyKeepMask(ServerLevel level, LevelChunkSection source,
     long[][] keep, int baseY, BlockState filler) {
-    LevelChunkSection result = new LevelChunkSection(level.palettedContainerFactory().createForBlockStates(),
-      reuseBiomes(source));
     PalettedContainer<BlockState> sourceStates = source.getStates();
     if (!(sourceStates.data.palette() instanceof GlobalPalette<?>)) {
-      remapKeepMask(sourceStates, result.getStates(), keep, baseY, filler);
+      PalettedContainer<BlockState> target = remapKeepMask(level, sourceStates, keep, baseY, filler);
+      LevelChunkSection result = new LevelChunkSection(target, reuseBiomes(source));
       result.recalcBlockCounts();
       return result;
     }
+    LevelChunkSection result = new LevelChunkSection(level.palettedContainerFactory().createForBlockStates(),
+      reuseBiomes(source));
     for (int ly = 0; ly < 16; ly++) {
       long[] layerKeep = keep[baseY + ly];
       for (int z = 0; z < 16; z++) {
@@ -446,21 +474,21 @@ final class ChunkShell {
     return result;
   }
 
-  private static void remapKeepMask(PalettedContainer<BlockState> source, PalettedContainer<BlockState> target,
+  private static PalettedContainer<BlockState> remapKeepMask(ServerLevel level, PalettedContainer<BlockState> source,
     long[][] keep, int baseY, BlockState filler) {
     var data = source.data;
     var palette = data.palette();
     int paletteSize = palette.getSize();
+    int needed = paletteSize + 1;
     int[] indices = INDICES.get();
     data.storage().unpack(indices);
-    int[] remap = REMAP.get();
-    if (remap.length < paletteSize) {
-      remap = new int[paletteSize];
-      REMAP.set(remap);
+
+    int[] freq = FREQ.get();
+    if (freq.length < needed) {
+      freq = new int[needed];
+      FREQ.set(freq);
     }
-    Arrays.fill(remap, 0, paletteSize, -1);
-    int fillerSlot = -1;
-    int size = 0;
+    Arrays.fill(freq, 0, needed, 0);
 
     for (int ly = 0; ly < 16; ly++) {
       long[] layerKeep = keep[baseY + ly];
@@ -468,46 +496,80 @@ final class ChunkShell {
       for (int z = 0; z < 16; z++) {
         long rowMask = (layerKeep[z >>> 2] >>> ((z & 3) << 4)) & 0xFFFFL;
         if (rowMask == 0L) {
-          if (fillerSlot == -1) {
-            target.getAndSetUnchecked(size & 15, size >> 8, (size >> 4) & 15, filler);
-            fillerSlot = size++;
-          }
+          freq[paletteSize] += 16;
           continue;
         }
         int rowOffset = yOffset | (z << 4);
         if (rowMask == 0xFFFFL) {
           for (int x = 0; x < 16; x++) {
-            int oldId = indices[rowOffset | x];
-            if (remap[oldId] == -1) {
-              target.getAndSetUnchecked(size & 15, size >> 8, (size >> 4) & 15, palette.valueFor(oldId));
-              remap[oldId] = size++;
-            }
+            freq[indices[rowOffset | x]]++;
           }
         } else {
           for (int x = 0; x < 16; x++) {
-            int idx = rowOffset | x;
             if (((rowMask >>> x) & 1L) != 0L) {
-              int oldId = indices[idx];
-              if (remap[oldId] == -1) {
-                target.getAndSetUnchecked(size & 15, size >> 8, (size >> 4) & 15, palette.valueFor(oldId));
-                remap[oldId] = size++;
-              }
-            } else if (fillerSlot == -1) {
-              target.getAndSetUnchecked(size & 15, size >> 8, (size >> 4) & 15, filler);
-              fillerSlot = size++;
+              freq[indices[rowOffset | x]]++;
+            } else {
+              freq[paletteSize]++;
             }
           }
         }
       }
     }
 
-    var storage = target.data.storage();
-    for (int id = 0; id < paletteSize; id++) {
-      if (remap[id] >= 0) {
-        remap[id] = storage.get(remap[id]);
+    int fillerAlias = -1;
+    if (freq[paletteSize] > 0) {
+      for (int id = 0; id < paletteSize; id++) {
+        if (freq[id] > 0 && palette.valueFor(id) == filler) {
+          freq[id] += freq[paletteSize];
+          freq[paletteSize] = 0;
+          fillerAlias = id;
+          break;
+        }
       }
     }
-    int fillerId = fillerSlot >= 0 ? storage.get(fillerSlot) : 0;
+
+    int[] order = ORDER.get();
+    if (order.length < needed) {
+      order = new int[needed];
+      ORDER.set(order);
+    }
+    int activeCount = 0;
+    for (int id = 0; id < needed; id++) {
+      if (freq[id] > 0) {
+        int count = freq[id];
+        int pos = activeCount++;
+        while (pos > 0 && freq[order[pos - 1]] < count) {
+          order[pos] = order[pos - 1];
+          pos--;
+        }
+        order[pos] = id;
+      }
+    }
+
+    BlockState primaryState = order[0] == paletteSize ? filler : palette.valueFor(order[0]);
+    var target = new PalettedContainer<>(primaryState, level.palettedContainerFactory().blockStatesStrategy());
+    if (activeCount <= 1) {
+      return target;
+    }
+
+    for (int slot = 1; slot < activeCount; slot++) {
+      int entry = order[slot];
+      BlockState state = entry == paletteSize ? filler : palette.valueFor(entry);
+      target.getAndSetUnchecked(slot & 15, slot >> 8, (slot >> 4) & 15, state);
+    }
+
+    int[] remap = REMAP.get();
+    if (remap.length < needed) {
+      remap = new int[needed];
+      REMAP.set(remap);
+    }
+    var storage = target.data.storage();
+    remap[order[0]] = 0;
+    for (int slot = 1; slot < activeCount; slot++) {
+      remap[order[slot]] = storage.get(slot);
+      storage.set(slot, 0);
+    }
+    int fillerId = fillerAlias >= 0 ? remap[fillerAlias] : remap[paletteSize];
 
     for (int ly = 0; ly < 16; ly++) {
       long[] layerKeep = keep[baseY + ly];
@@ -516,22 +578,31 @@ final class ChunkShell {
         long rowMask = (layerKeep[z >>> 2] >>> ((z & 3) << 4)) & 0xFFFFL;
         int rowOffset = yOffset | (z << 4);
         if (rowMask == 0L) {
-          for (int x = 0; x < 16; x++) {
-            storage.set(rowOffset | x, fillerId);
+          if (fillerId != 0) {
+            for (int x = 0; x < 16; x++) {
+              storage.set(rowOffset | x, fillerId);
+            }
           }
         } else if (rowMask == 0xFFFFL) {
           for (int x = 0; x < 16; x++) {
             int idx = rowOffset | x;
-            storage.set(idx, remap[indices[idx]]);
+            int mapped = remap[indices[idx]];
+            if (mapped != 0) {
+              storage.set(idx, mapped);
+            }
           }
         } else {
           for (int x = 0; x < 16; x++) {
             int idx = rowOffset | x;
-            storage.set(idx, ((rowMask >>> x) & 1L) != 0L ? remap[indices[idx]] : fillerId);
+            int mapped = ((rowMask >>> x) & 1L) != 0L ? remap[indices[idx]] : fillerId;
+            if (mapped != 0) {
+              storage.set(idx, mapped);
+            }
           }
         }
       }
     }
+    return target;
   }
 
   /**
