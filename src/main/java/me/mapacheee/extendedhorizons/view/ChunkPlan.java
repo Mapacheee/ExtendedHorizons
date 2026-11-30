@@ -30,6 +30,17 @@ final class ChunkPlan {
   }
 
   private void addDifference(ViewSnapshot from, ViewSnapshot subtract, int radius, boolean nativeDisk) {
+    int stepX = from.x() - subtract.x();
+    int stepZ = from.z() - subtract.z();
+    if (Math.abs(stepX) <= 1 && Math.abs(stepZ) <= 1 && (stepX != 0 || stepZ != 0)) {
+      long[] precomputed = ChunkOrder.moveOffsets(radius, stepX, stepZ, nativeDisk);
+      int baseX = from.x();
+      int baseZ = from.z();
+      for (long offset : precomputed) {
+        this.add(PacketAccess.chunkKey(baseX + ChunkPos.getX(offset), baseZ + ChunkPos.getZ(offset)));
+      }
+      return;
+    }
     int span = nativeDisk ? radius + 1 : radius;
     for (int dz = -span; dz <= span; dz++) {
       int z = from.z() + dz;
@@ -46,7 +57,7 @@ final class ChunkPlan {
     }
   }
 
-  private static int extent(int radius, int z, boolean nativeDisk) {
+  static int extent(int radius, int z, boolean nativeDisk) {
     if (nativeDisk) {
       int limit = radius + 1;
       if (Math.abs(z) > limit) {

@@ -46,7 +46,6 @@ import net.minecraft.world.level.ChunkPos;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.World;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -57,6 +56,7 @@ final class ChunkStream extends ChannelDuplexHandler {
   private static final int RETAIN_MARGIN = 2;
   private static final long CENTER_GRACE_NANOS = 100_000_000L;
   private static final long TELEPORT_TIMEOUT_NANOS = 1_000_000_000L;
+  private static final long NATIVE_CENTER_GRACE_NANOS = 300_000_000L;
 
   private final ChunkSource source;
   private final ChunkCompression compression;
@@ -72,7 +72,8 @@ final class ChunkStream extends ChannelDuplexHandler {
   private final LongOpenHashSet pending = new LongOpenHashSet();
   private final Long2LongOpenHashMap retries = new Long2LongOpenHashMap();
   private final ChunkPlan plan = new ChunkPlan();
-  private final ArrayDeque<ReadyChunk> ready = new ArrayDeque<>();
+  private ReadyChunk[] ready;
+  private int readySize;
   private final Long2ObjectLinkedOpenHashMap<ChunkData> updates;
   private final Long2ObjectOpenHashMap<ChunkData.Signature> snapshots;
   private final Long2ObjectOpenHashMap<SentExtended> extendedInfo = new Long2ObjectOpenHashMap<>();
@@ -89,6 +90,7 @@ final class ChunkStream extends ChannelDuplexHandler {
   private ViewSnapshot view;
   private ClientboundSetChunkCacheCenterPacket cacheCenter;
   private long centerMismatchSince;
+  private long waitingNativeSince;
   private Integer awaitingTeleportId;
   private long teleportDeadline;
   private boolean replanAfterTeleport;
@@ -109,6 +111,7 @@ final class ChunkStream extends ChannelDuplexHandler {
     this.share = global.share();
     this.playerBudget = new SendBudget(settings.playerBytesPerSecond());
     this.nativeChunks = nativeChunks;
+    this.ready = new ReadyChunk[Math.max(16, settings.inFlightPerPlayer() * 2)];
     this.deferNativePromotion = settings.culling().deferNativePromotion();
     this.incrementalUpdates = incrementalUpdates;
     this.updates = settings.chunkUpdates().enabled() ? new Long2ObjectLinkedOpenHashMap<>() : null;
@@ -498,9 +501,14 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.pacer.tick(now);
       int limit = this.settings.sendsPerTick();
       int sent = this.updates == null ? 0 : this.sendUpdates(Math.max(1, limit / 4), now);
-      sent += this.sendReady(limit - sent, now);
       this.fill();
-      this.sendReady(limit - sent, now);
+      if (this.nativeCenterReady(next, now)) {
+        sent += this.sendReady(limit - sent, now);
+        if (sent < limit && this.pending.size() < this.settings.inFlightPerPlayer()) {
+          this.fill();
+          this.sendReady(limit - sent, now);
+        }
+      }
       if (this.pacer.shouldProbe(now)) {
         this.context.write(new ClientboundPingPacket(this.pacer.startProbe(System.nanoTime())));
         this.needsFlush = true;
@@ -598,6 +606,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.setCenter(next.x(), next.z());
     }
     this.centerMismatchSince = 0;
+    this.waitingNativeSince = 0;
     return true;
   }
 
@@ -685,36 +694,91 @@ final class ChunkStream extends ChannelDuplexHandler {
         this.metrics.failures.increment();
       }
     } else {
-      this.ready.addLast(new ReadyChunk(key, data));
+      this.addReady(new ReadyChunk(key, ChunkPos.getX(key), ChunkPos.getZ(key), data));
     }
+  }
+
+  private boolean nativeCenterReady(ViewSnapshot next, long now) {
+    long centerKey = PacketAccess.chunkKey(next.x(), next.z());
+    if (this.nativeChunks.contains(centerKey) || this.extended.contains(centerKey)) {
+      this.waitingNativeSince = 0;
+      return true;
+    }
+    if (this.waitingNativeSince == 0) {
+      this.waitingNativeSince = now;
+    }
+    return now - this.waitingNativeSince >= NATIVE_CENTER_GRACE_NANOS;
+  }
+
+  private void addReady(ReadyChunk item) {
+    if (this.readySize == this.ready.length) {
+      this.ready = java.util.Arrays.copyOf(this.ready, this.ready.length * 2);
+    }
+    this.ready[this.readySize++] = item;
+  }
+
+  private void clearReady() {
+    java.util.Arrays.fill(this.ready, 0, this.readySize, null);
+    this.readySize = 0;
   }
 
   private int sendReady(int limit, long now) {
     int sent = 0;
-    while (sent < limit && !this.ready.isEmpty() && this.context.channel().isWritable()) {
-      ReadyChunk item = this.ready.getFirst();
+    while (sent < limit && this.readySize > 0 && this.context.channel().isWritable()) {
+      int bestIndex = this.nearestReadyIndex();
+      ReadyChunk item = this.ready[bestIndex];
       if (!this.desired(item.key()) || this.nativeChunks.contains(item.key())
         || (this.extended.contains(item.key()) && !this.needsFullChunk.contains(item.key()))) {
         this.pending.remove(item.key());
-        this.ready.removeFirst();
+        this.removeReady(bestIndex);
         this.metrics.obsolete.increment();
         continue;
       }
       if (!item.data().current()) {
-        this.ready.removeFirst();
+        this.removeReady(bestIndex);
         this.retryObsolete(item.key());
         continue;
       }
       if (!this.takeBudget(item.data().bytes(), now)) {
         break;
       }
-      this.ready.removeFirst();
+      this.removeReady(bestIndex);
       this.pending.remove(item.key());
       this.extended.add(item.key());
       this.writeChunk(item.key(), item.data(), false, false, null, item.data().bytes(), now);
       sent++;
     }
     return sent;
+  }
+
+  private int nearestReadyIndex() {
+    int count = this.readySize;
+    if (count <= 1 || this.view == null) {
+      return 0;
+    }
+    int cx = this.view.x();
+    int cz = this.view.z();
+    int best = 0;
+    int bestDist = Integer.MAX_VALUE;
+    for (int i = 0; i < count; i++) {
+      ReadyChunk item = this.ready[i];
+      int dx = item.x() - cx;
+      int dz = item.z() - cz;
+      int dist = dx * dx + dz * dz;
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  private void removeReady(int index) {
+    int last = --this.readySize;
+    if (index != last) {
+      this.ready[index] = this.ready[last];
+    }
+    this.ready[last] = null;
   }
 
   private void retryObsolete(long key) {
@@ -998,7 +1062,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.epoch++;
       this.pending.clear();
       this.plan.clear();
-      this.ready.clear();
+      this.clearReady();
       this.retries.clear();
       this.nextRetry = Long.MAX_VALUE;
       this.replanAfterTeleport = true;
@@ -1006,6 +1070,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.teleportDeadline = System.nanoTime() + TELEPORT_TIMEOUT_NANOS;
       var old = this.view;
       this.centerMismatchSince = 0;
+    this.waitingNativeSince = 0;
       if (old != null && old.enabled() && old.world() == world) {
         // Trim each hop, even when several teleports happen between player ticks.
         this.view = new ViewSnapshot(world, x, z, old.nativeDistance(), old.distance(), 0, true, old.y(), old.spectator());
@@ -1044,6 +1109,7 @@ final class ChunkStream extends ChannelDuplexHandler {
     this.awaitingTeleportId = null;
     this.teleportDeadline = 0;
     this.centerMismatchSince = 0;
+    this.waitingNativeSince = 0;
     this.compression.clear();
     if (this.farPlayers != null) {
       this.farPlayers.clear();
@@ -1066,7 +1132,7 @@ final class ChunkStream extends ChannelDuplexHandler {
     }
     this.plan.clear();
     this.pending.clear();
-    this.ready.clear();
+    this.clearReady();
     this.retries.clear();
     if (!keepNative) {
       this.nativeChunks.clear();
@@ -1170,7 +1236,7 @@ final class ChunkStream extends ChannelDuplexHandler {
   private record SentExtended(boolean modified, int surfaceMaxY, ChunkData.Revision revision) {
   }
 
-  private record ReadyChunk(long key, ChunkData data) {
+  private record ReadyChunk(long key, int x, int z, ChunkData data) {
   }
 
   private record PendingDelta(ChunkData next, ChunkData.Signature previous, CompletableFuture<ChunkDelta> result) {
