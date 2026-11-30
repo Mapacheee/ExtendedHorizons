@@ -4,6 +4,8 @@ import me.mapacheee.extendedhorizons.compat.LightPacketAccess;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
 import ca.spottedleaf.moonrise.patches.starlight.storage.StarlightSectionData;
+import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
+import com.google.common.collect.MapMaker;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.PooledByteBufAllocator;
 import net.minecraft.SharedConstants;
@@ -14,7 +16,9 @@ import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.util.SimpleBitStorage;
@@ -22,6 +26,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -30,6 +35,7 @@ import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.EnumMap;
 import java.util.List;
@@ -43,12 +49,13 @@ import java.security.NoSuchAlgorithmException;
 final class ChunkCodec {
 
   private static final int MAX_PACKET_BYTES = 8 * 1024 * 1024;
-  private static final String STARLIGHT_VERSION_TAG = "starlight.light_version";
   private static final int STARLIGHT_STATE_NULL = 0;
   private static final int STARLIGHT_STATE_UNINIT = 1;
   private static final int STARLIGHT_STATE_INIT = 2;
   private static final int STARLIGHT_STATE_HIDDEN = 3;
   private static final DataLayer EMPTY_LIGHT = new DataLayer();
+  private static final DataLayer FULL_SKY_LIGHT = fullSkyLight();
+  private static final Map<ServerLevel, EmptyTemplate[]> EMPTY_TEMPLATES = new MapMaker().weakKeys().makeMap();
   private static final ThreadLocal<MessageDigest> DIGEST = ThreadLocal.withInitial(() -> {
     try {
       return MessageDigest.getInstance("SHA-256");
@@ -75,7 +82,48 @@ final class ChunkCodec {
    * Captures a thread-safe immutable snapshot of a live LevelChunk on its owning region/main thread
    * so that ChunkShell, ChunkMask, and packet encoding can run off-thread on worker threads.
    */
-  static LoadedSnapshot captureLoaded(ServerLevel level, LevelChunk chunk, ChunkMask mask, boolean stripContainers) {
+  static boolean isAllAir(ChunkAccess chunk) {
+    for (LevelChunkSection section : chunk.getSections()) {
+      if (section != null && !section.hasOnlyAir()) {
+        return false;
+      }
+    }
+    return chunk.getBlockEntitiesPos().isEmpty();
+  }
+
+  static ChunkData tryEmptyLoaded(ServerLevel level, ChunkAccess chunk, boolean updates) {
+    if (!chunk.isLightCorrect() || !isAllAir(chunk)) {
+      return null;
+    }
+    var pos = chunk.getPos();
+    int chunkX = PacketAccess.x(pos);
+    int chunkZ = PacketAccess.z(pos);
+    var lightEngine = level.getChunkSource().getLightEngine();
+    int minSection = level.getMinSectionY();
+    int count = level.getSectionsCount();
+    var skyListener = level.dimensionType().hasSkyLight() ? lightEngine.getLayerListener(LightLayer.SKY) : null;
+    var blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
+    boolean hasFullSky = false;
+    for (int i = -1; i <= count; i++) {
+      SectionPos sectionPos = SectionPos.of(chunkX, minSection + i, chunkZ);
+      DataLayer block = blockListener.getDataLayerData(sectionPos);
+      if (block != null && !block.isEmpty()) {
+        return null;
+      }
+      if (skyListener != null) {
+        DataLayer sky = skyListener.getDataLayerData(sectionPos);
+        if (sky != null && !sky.isEmpty()) {
+          if (!isFullLight(sky)) {
+            return null;
+          }
+          hasFullSky = true;
+        }
+      }
+    }
+    return emptyChunk(level, chunkX, chunkZ, hasFullSky, updates);
+  }
+
+  static LoadedSnapshot captureLoaded(ServerLevel level, ChunkAccess chunk, ChunkMask mask, boolean stripContainers) {
     if (!chunk.isLightCorrect()) {
       return null;
     }
@@ -104,7 +152,7 @@ final class ChunkCodec {
     }
     boolean strippedContainers = false;
     List<EntityRecord> entities = new ArrayList<>();
-    for (BlockEntity entity : chunk.getBlockEntities().values()) {
+    for (BlockEntity entity : chunk.blockEntities.values()) {
       if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
         strippedContainers = true;
         continue;
@@ -116,6 +164,34 @@ final class ChunkCodec {
       }
       CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
       entities.add(new EntityRecord(blockPos.immutable(), entity.getType(), update.isEmpty() ? null : update.copy()));
+    }
+    if (!(chunk instanceof LevelChunk)) {
+      for (BlockPos blockPos : chunk.getBlockEntitiesPos()) {
+        if (chunk.blockEntities.containsKey(blockPos)) {
+          continue;
+        }
+        CompoundTag tag = chunk.getBlockEntityNbt(blockPos);
+        if (tag == null) {
+          continue;
+        }
+        if (stripContainers && ChunkShell.isNonRenderedContainerId(tag.getStringOr("id", ""))) {
+          strippedContainers = true;
+          continue;
+        }
+        var state = chunk.getBlockState(blockPos);
+        if (!state.hasBlockEntity() || (mask != null && mask.test(state, blockPos.getY()))) {
+          continue;
+        }
+        BlockEntity entity = BlockEntity.loadStatic(blockPos, state, tag, level.registryAccess());
+        if (entity != null && entity.isValidBlockState(state)) {
+          if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
+            strippedContainers = true;
+            continue;
+          }
+          CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
+          entities.add(new EntityRecord(blockPos.immutable(), entity.getType(), update.isEmpty() ? null : update));
+        }
+      }
     }
     Map<Heightmap.Types, long[]> heights = new EnumMap<>(Heightmap.Types.class);
     for (var entry : chunk.getHeightmaps()) {
@@ -164,7 +240,7 @@ final class ChunkCodec {
       }
       LightPacketAccess.write(output, PacketAccess.lightData(packet));
       int lightBytes = output.writerIndex() - bytes;
-      return snapshot(packet, buffer, bytes - lightBytes, bytes);
+      return snapshot(packet, buffer, bytes - lightBytes, bytes, false, Integer.MAX_VALUE);
     } finally {
       buffer.release();
     }
@@ -193,11 +269,11 @@ final class ChunkCodec {
       return new DiskResult(DiskIssue.POSITION);
     }
     SerializableChunkData data = SerializableChunkData.parse(level, level.palettedContainerFactory(), tag);
-    if (data == null || data.chunkStatus() != ChunkStatus.FULL) {
+    if (data == null || !data.chunkStatus().isOrAfter(ChunkStatus.LIGHT)) {
       return new DiskResult(DiskIssue.INCOMPLETE);
     }
-    boolean vanillaLight = !tag.contains(STARLIGHT_VERSION_TAG) && tag.getBooleanOr("isLightOn", false);
-    if (!data.lightCorrect() && !vanillaLight && !hasCompatibleStarlight(tag)) {
+    boolean vanillaLight = !tag.contains(SaveUtil.STARLIGHT_VERSION_TAG) && tag.getBooleanOr("isLightOn", false);
+    if (!hasValidDiskLight(tag, data.lightCorrect())) {
       return new DiskResult(DiskIssue.LIGHT);
     }
     int count = level.getSectionsCount();
@@ -217,6 +293,21 @@ final class ChunkCodec {
         if (level.dimensionType().hasSkyLight()) {
           skyLight[lightIndex] = vanillaLight ? section.skyLight() : light(section.skyLight(), state.starlight$getSkyLightState());
         }
+      }
+    }
+    boolean allAir = data.blockEntities().isEmpty();
+    if (allAir) {
+      for (int i = 0; i < count; i++) {
+        if (sections[i] != null && !sections[i].hasOnlyAir()) {
+          allAir = false;
+          break;
+        }
+      }
+    }
+    if (allAir) {
+      ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, updates);
+      if (emptyChunk != null) {
+        return new DiskResult(emptyChunk, null);
       }
     }
     LevelChunkSection empty = null;
@@ -240,11 +331,98 @@ final class ChunkCodec {
     return new DiskResult(chunk, chunk == null ? DiskIssue.SIZE : null);
   }
 
+  static boolean hasValidDiskLight(CompoundTag tag, boolean lightCorrect) {
+    if (tag.contains(SaveUtil.STARLIGHT_VERSION_TAG)) {
+      return hasCompatibleStarlight(tag);
+    }
+    return lightCorrect || tag.getBooleanOr("isLightOn", false);
+  }
+
   static boolean hasCompatibleStarlight(CompoundTag tag) {
-    // Versions 10 and 11 share the section light arrays and states used by the client snapshot.
-    // isLightOn=false when its own version tag marks the saved light as valid.
-    int version = tag.getIntOr(STARLIGHT_VERSION_TAG, -1);
-    return (version == 10 || version == 11) && tag.get("isLightOn") instanceof ByteTag;
+    int version = tag.getIntOr(SaveUtil.STARLIGHT_VERSION_TAG, -1);
+    return version == SaveUtil.getLightVersion() && tag.get("isLightOn") instanceof ByteTag;
+  }
+
+  private record EmptyTemplate(ClientboundLevelChunkPacketData chunkData, ClientboundLightUpdatePacketData lightData,
+    int bytes, ChunkData.Signature signature) {
+  }
+
+  private static DataLayer fullSkyLight() {
+    byte[] data = new byte[2048];
+    Arrays.fill(data, (byte) 0xFF);
+    return new DataLayer(data);
+  }
+
+  private static boolean isFullLight(DataLayer layer) {
+    byte[] data = layer.getData();
+    if (data.length != 2048) {
+      return false;
+    }
+    for (byte value : data) {
+      if (value != (byte) 0xFF) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static ChunkData tryEmptyFromLayers(ServerLevel level, int x, int z,
+    DataLayer[] skyLight, DataLayer[] blockLight, boolean updates) {
+    for (DataLayer block : blockLight) {
+      if (block != null && !block.isEmpty()) {
+        return null;
+      }
+    }
+    boolean hasFullSky = false;
+    if (level.dimensionType().hasSkyLight()) {
+      for (DataLayer sky : skyLight) {
+        if (sky != null && !sky.isEmpty()) {
+          if (!isFullLight(sky)) {
+            return null;
+          }
+          hasFullSky = true;
+        }
+      }
+    }
+    return emptyChunk(level, x, z, hasFullSky, updates);
+  }
+
+  private static ChunkData emptyChunk(ServerLevel level, int x, int z, boolean fullSky, boolean updates) {
+    EmptyTemplate[] pair = EMPTY_TEMPLATES.computeIfAbsent(level, ignored -> new EmptyTemplate[2]);
+    int slot = fullSky && level.dimensionType().hasSkyLight() ? 1 : 0;
+    EmptyTemplate template = pair[slot];
+    if (template == null) {
+      synchronized (pair) {
+        template = pair[slot];
+        if (template == null) {
+          template = buildEmptyTemplate(level, slot == 1);
+          pair[slot] = template;
+        }
+      }
+    }
+    var packet = new ClientboundLevelChunkWithLightPacket(x, z, template.chunkData(), template.lightData());
+    packet.setReady(true);
+    if (!updates) {
+      return new ChunkData(packet, template.bytes(), null, null, null, false, Integer.MIN_VALUE);
+    }
+    return new ChunkData(packet, template.bytes(), null, template.signature(),
+      LightPacketAccess.packet(x, z, template.lightData()), false, Integer.MIN_VALUE);
+  }
+
+  private static EmptyTemplate buildEmptyTemplate(ServerLevel level, boolean fullSky) {
+    int count = level.getSectionsCount();
+    LevelChunkSection emptySection = new LevelChunkSection(level.palettedContainerFactory());
+    LevelChunkSection[] sections = new LevelChunkSection[count];
+    Arrays.fill(sections, emptySection);
+    DataLayer[] blockLight = new DataLayer[count + 2];
+    DataLayer[] skyLight = new DataLayer[count + 2];
+    if (fullSky && level.dimensionType().hasSkyLight()) {
+      Arrays.fill(skyLight, FULL_SKY_LIGHT);
+    }
+    ChunkData built = encode(level, 0, 0, sections, Map.of(), List.of(),
+      output -> writeLight(output, skyLight, blockLight), true, false, Integer.MIN_VALUE);
+    return new EmptyTemplate(PacketAccess.chunkData(built.packet()), PacketAccess.lightData(built.packet()),
+      built.bytes(), built.signature());
   }
 
   private static ChunkData encode(ServerLevel level, int x, int z, LevelChunkSection[] sections,
@@ -281,10 +459,6 @@ final class ChunkCodec {
     } finally {
       buffer.release();
     }
-  }
-
-  private static ChunkData snapshot(ClientboundLevelChunkWithLightPacket packet, ByteBuf buffer, int lightStart, int bytes) {
-    return snapshot(packet, buffer, lightStart, bytes, false, Integer.MAX_VALUE);
   }
 
   private static ChunkData snapshot(ClientboundLevelChunkWithLightPacket packet, ByteBuf buffer, int lightStart, int bytes,

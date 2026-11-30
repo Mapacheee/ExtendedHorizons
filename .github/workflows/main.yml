@@ -2,9 +2,9 @@ name: Build ExtendedHorizons
 
 on:
   push:
-    branches: [ "v3", "dev" ]
+    branches: [ "v4", "v3", "dev" ]
   pull_request:
-    branches: [ "v3", "dev" ]
+    branches: [ "v4", "v3", "dev" ]
   workflow_dispatch:
 
 jobs:
@@ -39,7 +39,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build with Gradle
-        run: ./gradlew shadowJar --no-daemon
+        run: ./gradlew test checkstyleMain shadowJar --no-daemon
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4

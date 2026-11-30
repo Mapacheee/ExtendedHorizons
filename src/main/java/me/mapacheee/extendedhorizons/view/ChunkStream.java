@@ -106,11 +106,6 @@ final class ChunkStream extends ChannelDuplexHandler {
   private FlushConsolidationHandler flushConsolidation;
 
   ChunkStream(ChunkSource source, Config settings, ViewMetrics metrics, SendBudget global,
-    CompressionCache compression, LongOpenHashSet nativeChunks, boolean incrementalUpdates) {
-    this(source, settings, metrics, global, compression, nativeChunks, incrementalUpdates, false, null);
-  }
-
-  ChunkStream(ChunkSource source, Config settings, ViewMetrics metrics, SendBudget global,
     CompressionCache compression, LongOpenHashSet nativeChunks, boolean incrementalUpdates,
     boolean bedrock, java.util.function.IntConsumer radiusSync) {
     this.source = source;

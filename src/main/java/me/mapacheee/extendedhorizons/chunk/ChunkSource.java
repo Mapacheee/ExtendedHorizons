@@ -10,7 +10,9 @@ import me.mapacheee.extendedhorizons.config.Config;
 import me.mapacheee.extendedhorizons.compat.LightPacketAccess;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.craftbukkit.CraftWorld;
@@ -113,10 +115,6 @@ public final class ChunkSource implements AutoCloseable {
     return mask.empty() ? null : mask;
   }
 
-  public CompletableFuture<ChunkData> tryRead(World world, int x, int z) {
-    return this.tryRead(world, x, z, true);
-  }
-
   public CompletableFuture<ChunkData> tryRead(World world, int x, int z, boolean allowShell) {
     if (this.closed) {
       return CompletableFuture.completedFuture(null);
@@ -163,12 +161,21 @@ public final class ChunkSource implements AutoCloseable {
     return job.result.copy();
   }
 
+  private static ChunkAccess getLoadedLightChunk(ServerLevel level, int x, int z) {
+    LevelChunk full = level.getChunkSource().getChunkAtIfLoadedImmediately(x, z);
+    if (full != null) {
+      return full;
+    }
+    var holder = level.moonrise$getChunkTaskScheduler().chunkHolderManager.getChunkHolder(x, z);
+    return holder == null ? null : holder.getChunkIfPresent(ChunkStatus.LIGHT);
+  }
+
   private void startRead(World world, Job job) {
     int x = job.key.x();
     int z = job.key.z();
     try {
       ServerLevel level = ((CraftWorld) world).getHandle();
-      if (level.getChunkSource().getChunkAtIfLoadedImmediately(x, z) == null) {
+      if (getLoadedLightChunk(level, x, z) == null) {
         this.readDisk(level, job);
       } else if (Bukkit.isOwnedByCurrentRegion(world, x, z)) {
         this.capture(world, level, job);
@@ -307,18 +314,26 @@ public final class ChunkSource implements AutoCloseable {
       return;
     }
     try {
-      LevelChunk chunk = level.getChunkSource().getChunkAtIfLoadedImmediately(job.key.x(), job.key.z());
+      ChunkAccess chunk = getLoadedLightChunk(level, job.key.x(), job.key.z());
       if (chunk == null && job.recoveringLight) {
         this.finish(job, null, null);
       } else if (chunk == null) {
         this.readDisk(level, job);
       } else {
         this.captures.increment();
+        ChunkData emptyData = ChunkCodec.tryEmptyLoaded(level, chunk, this.revisions != null);
+        if (emptyData != null) {
+          if (job.recoveringLight) {
+            this.recoveredLight.increment();
+          }
+          this.finish(job, emptyData, null);
+          return;
+        }
         boolean useShell = job.key.shelled();
         boolean stripContainers = useShell && this.stripNonRenderedContainers;
         ChunkMask mask = this.mask(level);
-        if (!ChunkCodec.needsAsyncEncode(level, mask, useShell)) {
-          ChunkData data = ChunkCodec.loadedDirect(level, chunk, this.revisions != null);
+        if (chunk instanceof LevelChunk levelChunk && !ChunkCodec.needsAsyncEncode(level, mask, useShell)) {
+          ChunkData data = ChunkCodec.loadedDirect(level, levelChunk, this.revisions != null);
           if (job.recoveringLight && data != null) {
             this.recoveredLight.increment();
           }

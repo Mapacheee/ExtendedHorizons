@@ -14,11 +14,6 @@ public record ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, 
     this(packet, bytes, revision, null, null, false, Integer.MAX_VALUE);
   }
 
-  public ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, Revision revision,
-    Signature signature, ClientboundLightUpdatePacket lightPacket) {
-    this(packet, bytes, revision, signature, lightPacket, false, Integer.MAX_VALUE);
-  }
-
   public boolean current() {
     return this.revision == null || this.revision.current;
   }
