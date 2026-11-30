@@ -501,10 +501,6 @@ final class ChunkShell {
       }
     }
 
-    if (size <= 1) {
-      return;
-    }
-
     var storage = target.data.storage();
     for (int id = 0; id < paletteSize; id++) {
       if (remap[id] >= 0) {
@@ -612,6 +608,12 @@ final class ChunkShell {
         k1 |= up[1];
         k2 |= up[2];
         k3 |= up[3];
+      } else {
+        // Above highestSection (y == height) is pure air / open sky, so the entire top layer is exposed.
+        k0 = -1L;
+        k1 = -1L;
+        k2 = -1L;
+        k3 = -1L;
       }
       if (y > floorY) {
         long[] down = exterior[y - 1];

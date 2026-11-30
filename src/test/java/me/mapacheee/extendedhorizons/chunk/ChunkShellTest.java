@@ -3,6 +3,7 @@ package me.mapacheee.extendedhorizons.chunk;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -216,6 +217,30 @@ class ChunkShellTest {
 
     for (int y = 0; y < height; y++) {
       assertArrayEquals(fullKeep[y], fastKeep[y], "Mismatch at y=" + y);
+    }
+  }
+
+  @Test
+  void preservesFlatTopLayerAtSectionCeiling() {
+    int height = 32;
+    long[][] opaque = new long[height][4];
+    long[][] seeds = new long[height][4];
+    // Completely solid flat island/rooftop flush with y == height - 1 (ly == 15 of highestSection)
+    for (int y = 0; y < height; y++) {
+      for (int w = 0; w < 4; w++) {
+        opaque[y][w] = -1L;
+      }
+    }
+    long[][] exterior = ChunkShell.floodFillExterior(opaque, seeds, 0, height);
+    long[][] keep = ChunkShell.computeKeepMask(exterior, 0, height, height);
+
+    // Every single voxel on y == height - 1 is exposed to open sky above and must be kept verbatim.
+    for (int w = 0; w < 4; w++) {
+      assertEquals(-1L, keep[height - 1][w]);
+    }
+    // Buried interior voxels below y == height - 1 remain culled.
+    for (int w = 0; w < 4; w++) {
+      assertEquals(0L, keep[height - 2][w]);
     }
   }
 }
