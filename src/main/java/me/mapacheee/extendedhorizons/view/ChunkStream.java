@@ -57,6 +57,7 @@ final class ChunkStream extends ChannelDuplexHandler {
   private static final long CENTER_GRACE_NANOS = 100_000_000L;
   private static final long TELEPORT_TIMEOUT_NANOS = 1_000_000_000L;
   private static final long NATIVE_CENTER_GRACE_NANOS = 300_000_000L;
+  private static final long BEDROCK_RING_GRACE_NANOS = 400_000_000L;
 
   private final ChunkSource source;
   private final ChunkCompression compression;
@@ -80,6 +81,9 @@ final class ChunkStream extends ChannelDuplexHandler {
   private final Long2ObjectOpenHashMap<ClientboundLevelChunkWithLightPacket> deferredNative = new Long2ObjectOpenHashMap<>();
   private final Long2ObjectOpenHashMap<SentExtended> deferredMeta = new Long2ObjectOpenHashMap<>();
   private final boolean deferNativePromotion;
+  private final boolean bedrock;
+  private final boolean skipShell;
+  private final java.util.function.IntConsumer radiusSync;
   private final boolean incrementalUpdates;
   private boolean inNativeBatch;
   private int suppressedInBatch;
@@ -103,6 +107,12 @@ final class ChunkStream extends ChannelDuplexHandler {
 
   ChunkStream(ChunkSource source, Config settings, ViewMetrics metrics, SendBudget global,
     CompressionCache compression, LongOpenHashSet nativeChunks, boolean incrementalUpdates) {
+    this(source, settings, metrics, global, compression, nativeChunks, incrementalUpdates, false, null);
+  }
+
+  ChunkStream(ChunkSource source, Config settings, ViewMetrics metrics, SendBudget global,
+    CompressionCache compression, LongOpenHashSet nativeChunks, boolean incrementalUpdates,
+    boolean bedrock, java.util.function.IntConsumer radiusSync) {
     this.source = source;
     this.compression = new ChunkCompression(compression, metrics, settings.reuseEncodedChunks());
     this.settings = settings;
@@ -113,6 +123,9 @@ final class ChunkStream extends ChannelDuplexHandler {
     this.nativeChunks = nativeChunks;
     this.ready = new ReadyChunk[Math.max(16, settings.inFlightPerPlayer() * 2)];
     this.deferNativePromotion = settings.culling().deferNativePromotion();
+    this.bedrock = bedrock;
+    this.skipShell = bedrock && settings.culling().bedrockSkipShell();
+    this.radiusSync = radiusSync;
     this.incrementalUpdates = incrementalUpdates;
     this.updates = settings.chunkUpdates().enabled() ? new Long2ObjectLinkedOpenHashMap<>() : null;
     this.snapshots = this.updates == null ? null : new Long2ObjectOpenHashMap<>();
@@ -121,6 +134,13 @@ final class ChunkStream extends ChannelDuplexHandler {
   @Override
   public void handlerAdded(ChannelHandlerContext ctx) {
     this.context = ctx;
+    if (ctx.pipeline().get(LoginRadiusHandler.NAME) != null) {
+      ctx.pipeline().remove(LoginRadiusHandler.NAME);
+    }
+    Integer initialRadius = ctx.channel().attr(LoginRadiusHandler.INITIAL_RADIUS).getAndSet(null);
+    if (initialRadius != null) {
+      this.advertised = initialRadius;
+    }
     if (this.settings.farPlayers().enabled()) {
       this.farPlayers = (FarPlayerChannel) ctx.pipeline().get(FarPlayerChannel.NAME);
     }
@@ -559,6 +579,9 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.advertised = distance;
       this.context.write(new ClientboundSetChunkCacheRadiusPacket(distance));
       this.needsFlush = true;
+      if (this.radiusSync != null) {
+        this.radiusSync.accept(distance);
+      }
     }
   }
 
@@ -655,7 +678,7 @@ final class ChunkStream extends ChannelDuplexHandler {
         this.plan.advance();
         continue;
       }
-      CompletableFuture<ChunkData> future = this.source.tryRead(this.view.world(), x, z);
+      CompletableFuture<ChunkData> future = this.source.tryRead(this.view.world(), x, z, !this.skipShell);
       if (future == null) {
         break;
       }
@@ -699,6 +722,26 @@ final class ChunkStream extends ChannelDuplexHandler {
   }
 
   private boolean nativeCenterReady(ViewSnapshot next, long now) {
+    if (this.bedrock) {
+      boolean allReady = true;
+      for (int dx = -1; dx <= 1 && allReady; dx++) {
+        for (int dz = -1; dz <= 1; dz++) {
+          long key = PacketAccess.chunkKey(next.x() + dx, next.z() + dz);
+          if (!this.nativeChunks.contains(key) && !this.extended.contains(key)) {
+            allReady = false;
+            break;
+          }
+        }
+      }
+      if (allReady) {
+        this.waitingNativeSince = 0;
+        return true;
+      }
+      if (this.waitingNativeSince == 0) {
+        this.waitingNativeSince = now;
+      }
+      return now - this.waitingNativeSince >= BEDROCK_RING_GRACE_NANOS;
+    }
     long centerKey = PacketAccess.chunkKey(next.x(), next.z());
     if (this.nativeChunks.contains(centerKey) || this.extended.contains(centerKey)) {
       this.waitingNativeSince = 0;

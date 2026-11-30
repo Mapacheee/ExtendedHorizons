@@ -107,10 +107,15 @@ public final class ChunkSource implements AutoCloseable {
   }
 
   public CompletableFuture<ChunkData> tryRead(World world, int x, int z) {
+    return this.tryRead(world, x, z, true);
+  }
+
+  public CompletableFuture<ChunkData> tryRead(World world, int x, int z, boolean allowShell) {
     if (this.closed) {
       return CompletableFuture.completedFuture(null);
     }
-    Key key = new Key(world.getUID(), x, z);
+    boolean shelled = allowShell && this.surfaceShell;
+    Key key = new Key(world.getUID(), x, z, shelled);
     Entry cached;
     Job job = null;
     boolean start = false;
@@ -172,11 +177,19 @@ public final class ChunkSource implements AutoCloseable {
     if (this.revisions == null || this.closed) {
       return null;
     }
-    Key key = new Key(world.getUID(), x, z);
+    Key key = new Key(world.getUID(), x, z, this.surfaceShell);
+    Key altKey = this.surfaceShell ? new Key(world.getUID(), x, z, false) : null;
     Job job;
     synchronized (this) {
       if (this.closed) {
         return null;
+      }
+      if (altKey != null) {
+        Job altPrev = this.pending.get(altKey);
+        if (!waitingForEdit(altPrev)) {
+          this.discardEdited(altKey, altPrev);
+          this.pending.remove(altKey);
+        }
       }
       Job previous = this.pending.get(key);
       if (waitingForEdit(previous)) {
@@ -214,15 +227,22 @@ public final class ChunkSource implements AutoCloseable {
     if (this.revisions == null) {
       return;
     }
-    Key key = new Key(world.getUID(), x, z);
+    UUID worldId = world.getUID();
     synchronized (this) {
       if (!this.closed) {
-        Job previous = this.pending.get(key);
-        if (!waitingForEdit(previous)) {
-          this.discardEdited(key, previous);
-          this.pending.remove(key);
+        this.invalidateKeyLocked(new Key(worldId, x, z, false));
+        if (this.surfaceShell) {
+          this.invalidateKeyLocked(new Key(worldId, x, z, true));
         }
       }
+    }
+  }
+
+  private void invalidateKeyLocked(Key key) {
+    Job previous = this.pending.get(key);
+    if (!waitingForEdit(previous)) {
+      this.discardEdited(key, previous);
+      this.pending.remove(key);
     }
   }
 
@@ -287,8 +307,10 @@ public final class ChunkSource implements AutoCloseable {
         this.readDisk(level, job);
       } else {
         this.captures.increment();
+        boolean useShell = job.key.shelled();
+        boolean stripContainers = useShell && this.stripNonRenderedContainers;
         ChunkMask mask = this.mask(level);
-        if (!ChunkCodec.needsAsyncEncode(level, mask, this.surfaceShell)) {
+        if (!ChunkCodec.needsAsyncEncode(level, mask, useShell)) {
           ChunkData data = ChunkCodec.loadedDirect(level, chunk, this.revisions != null);
           if (job.recoveringLight && data != null) {
             this.recoveredLight.increment();
@@ -296,7 +318,7 @@ public final class ChunkSource implements AutoCloseable {
           this.finish(job, data, null);
           return;
         }
-        ChunkCodec.LoadedSnapshot snapshot = ChunkCodec.captureLoaded(level, chunk, mask, this.stripNonRenderedContainers);
+        ChunkCodec.LoadedSnapshot snapshot = ChunkCodec.captureLoaded(level, chunk, mask, stripContainers);
         if (snapshot == null) {
           this.finish(job, null, null);
           return;
@@ -308,7 +330,7 @@ public final class ChunkSource implements AutoCloseable {
                 this.finish(job, null, null);
                 return;
               }
-              ChunkData data = ChunkCodec.encodeLoaded(level, snapshot, mask, this.surfaceShell, this.revisions != null);
+              ChunkData data = ChunkCodec.encodeLoaded(level, snapshot, mask, useShell, this.revisions != null);
               if (job.recoveringLight && data != null) {
                 this.recoveredLight.increment();
               }
@@ -349,8 +371,9 @@ public final class ChunkSource implements AutoCloseable {
                 this.finish(job, null, null);
                 return;
               }
+              boolean useShell = job.key.shelled();
               var result = ChunkCodec.disk(level, job.key.x(), job.key.z(), tag, this.mask(level),
-                this.surfaceShell, this.stripNonRenderedContainers, this.revisions != null);
+                useShell, useShell && this.stripNonRenderedContainers, this.revisions != null);
               if (result.issue() != null) {
                 this.diskIssues.get(result.issue()).increment();
                 job.diskUnavailable = result.issue() != ChunkCodec.DiskIssue.LIGHT;
@@ -468,7 +491,11 @@ public final class ChunkSource implements AutoCloseable {
   }
 
   public void invalidate(World world, int x, int z) {
-    this.invalidate(new Key(world.getUID(), x, z));
+    UUID worldId = world.getUID();
+    this.invalidate(new Key(worldId, x, z, false));
+    if (this.surfaceShell) {
+      this.invalidate(new Key(worldId, x, z, true));
+    }
   }
 
   private synchronized void invalidate(Key key) {
@@ -558,7 +585,7 @@ public final class ChunkSource implements AutoCloseable {
     }
   }
 
-  private record Key(UUID world, int x, int z) {
+  private record Key(UUID world, int x, int z, boolean shelled) {
   }
 
   private record Entry(ChunkData data, long expires) {

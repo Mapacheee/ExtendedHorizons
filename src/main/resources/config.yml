@@ -37,6 +37,7 @@ culling:
     enabled: true
     delay-seconds: 5
   defer-native-promotion: true
+  bedrock-skip-shell: true
 
 anti-xray:
   enabled: false
