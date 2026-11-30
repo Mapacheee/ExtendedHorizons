@@ -68,7 +68,13 @@ public final class ChunkSource implements AutoCloseable {
 
   public ChunkSource(Plugin plugin, Config settings) {
     this.plugin = plugin;
-    int workerCount = settings.workers();
+    int configuredWorkers = settings.workers();
+    int processors = Runtime.getRuntime().availableProcessors();
+    int workerCount = Math.min(configuredWorkers, Math.max(1, processors - 1));
+    if (workerCount < configuredWorkers) {
+      plugin.getLogger().info("Clamped chunk workers from " + configuredWorkers + " to " + workerCount
+        + " (" + processors + " available processors)");
+    }
     int maxInFlight = settings.globalInFlight();
     boolean updates = settings.chunkUpdates().enabled();
     Config.AntiXray antiXray = settings.antiXray();
@@ -89,6 +95,7 @@ public final class ChunkSource implements AutoCloseable {
       new ArrayBlockingQueue<>(maxInFlight), task -> {
         Thread thread = new Thread(task, "EH-chunk-" + sequence.incrementAndGet());
         thread.setDaemon(true);
+        thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
         thread.setContextClassLoader(ChunkSource.class.getClassLoader());
         return thread;
       });
