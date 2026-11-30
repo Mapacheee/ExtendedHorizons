@@ -36,6 +36,7 @@ culling:
   underground-throttle:
     enabled: true
     delay-seconds: 5
+  defer-native-promotion: true
 
 anti-xray:
   enabled: false

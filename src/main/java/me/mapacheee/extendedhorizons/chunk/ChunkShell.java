@@ -174,6 +174,7 @@ final class ChunkShell {
     BlockState upperFiller = level.dimension() == Level.END ? Blocks.END_STONE.defaultBlockState() : Blocks.STONE.defaultBlockState();
     BlockState lowerFiller = level.dimension() == Level.END ? upperFiller : Blocks.DEEPSLATE.defaultBlockState();
 
+    boolean modified = scanFloorSection > 0;
     boolean[] fullyUnified = new boolean[sections.length];
     for (int s = 0; s < scanFloorSection; s++) {
       int sectionY = minSectionY + s;
@@ -201,6 +202,7 @@ final class ChunkShell {
       }
       int sectionY = minSectionY + s;
       BlockState filler = sectionY < 0 ? lowerFiller : upperFiller;
+      modified = true;
       if (!anyKept) {
         sections[s] = singleValueSection(level, sections[s], filler);
         fullyUnified[s] = true;
@@ -227,7 +229,8 @@ final class ChunkShell {
       }
     }
 
-    return new Result(keep, minY, floorY, height);
+    int surfaceMaxY = minY + height - 1;
+    return new Result(keep, minY, floorY, height, modified, surfaceMaxY);
   }
 
   private static void clearSection(long[][] opaque, long[][] seeds, int baseY) {
@@ -700,18 +703,30 @@ final class ChunkShell {
   }
 
   static final class Result {
-    static final Result NONE = new Result(null, 0, 0, 0);
+    static final Result NONE = new Result(null, 0, 0, 0, false, Integer.MAX_VALUE);
 
     private final long[][] keep;
     private final int minY;
     private final int floorY;
     private final int height;
+    private final boolean modified;
+    private final int surfaceMaxY;
 
-    private Result(long[][] keep, int minY, int floorY, int height) {
+    private Result(long[][] keep, int minY, int floorY, int height, boolean modified, int surfaceMaxY) {
       this.keep = keep;
       this.minY = minY;
       this.floorY = floorY;
       this.height = height;
+      this.modified = modified;
+      this.surfaceMaxY = surfaceMaxY;
+    }
+
+    boolean modified() {
+      return this.modified;
+    }
+
+    int surfaceMaxY() {
+      return this.surfaceMaxY;
     }
 
     boolean keepBlock(int x, int y, int z) {

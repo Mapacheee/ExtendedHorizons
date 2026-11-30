@@ -64,7 +64,7 @@ final class ChunkCodec {
   }
 
   record LoadedSnapshot(int x, int z, LevelChunkSection[] sections, Map<Heightmap.Types, long[]> heights,
-    List<EntityRecord> entities, DataLayer[] skyLight, DataLayer[] blockLight) {
+    List<EntityRecord> entities, DataLayer[] skyLight, DataLayer[] blockLight, boolean strippedContainers) {
   }
 
   static boolean needsAsyncEncode(ServerLevel level, ChunkMask mask, boolean surfaceShell) {
@@ -102,9 +102,11 @@ final class ChunkCodec {
       DataLayer block = blockListener.getDataLayerData(sectionPos);
       blockLight[i + 1] = block == null ? null : (block.isEmpty() ? EMPTY_LIGHT : block.copy());
     }
+    boolean strippedContainers = false;
     List<EntityRecord> entities = new ArrayList<>();
     for (BlockEntity entity : chunk.getBlockEntities().values()) {
       if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
+        strippedContainers = true;
         continue;
       }
       BlockPos blockPos = entity.getBlockPos();
@@ -121,7 +123,7 @@ final class ChunkCodec {
         heights.put(entry.getKey(), entry.getValue().getRawData().clone());
       }
     }
-    return new LoadedSnapshot(chunkX, chunkZ, sections, heights, entities, skyLight, blockLight);
+    return new LoadedSnapshot(chunkX, chunkZ, sections, heights, entities, skyLight, blockLight, strippedContainers);
   }
 
   static ChunkData encodeLoaded(ServerLevel level, LoadedSnapshot snapshot, ChunkMask mask,
@@ -138,8 +140,9 @@ final class ChunkCodec {
         .filter(entity -> shellResult.keepBlock(entity.pos().getX(), entity.pos().getY(), entity.pos().getZ()))
         .toList();
     }
+    boolean modified = shellResult.modified() || mask != null || snapshot.strippedContainers();
     return encode(level, snapshot.x(), snapshot.z(), snapshot.sections(), snapshot.heights(), entities,
-      output -> writeLight(output, snapshot.skyLight(), snapshot.blockLight()), updates);
+      output -> writeLight(output, snapshot.skyLight(), snapshot.blockLight()), updates, modified, shellResult.surfaceMaxY());
   }
 
   static ChunkData loadedDirect(ServerLevel level, LevelChunk chunk, boolean updates) {
@@ -229,9 +232,11 @@ final class ChunkCodec {
     if (mask != null) {
       mask.apply(level, sections);
     }
-    List<EntityRecord> entities = diskBlockEntities(level, data, sections, shellResult, stripContainers);
+    boolean[] stripped = new boolean[1];
+    List<EntityRecord> entities = diskBlockEntities(level, data, sections, shellResult, stripContainers, stripped);
+    boolean modified = shellResult.modified() || mask != null || stripped[0];
     ChunkData chunk = encode(level, x, z, sections, data.heightmaps(), entities,
-      output -> writeLight(output, skyLight, blockLight), updates);
+      output -> writeLight(output, skyLight, blockLight), updates, modified, shellResult.surfaceMaxY());
     return new DiskResult(chunk, chunk == null ? DiskIssue.SIZE : null);
   }
 
@@ -243,7 +248,8 @@ final class ChunkCodec {
   }
 
   private static ChunkData encode(ServerLevel level, int x, int z, LevelChunkSection[] sections,
-    Map<Heightmap.Types, long[]> heights, List<EntityRecord> entities, Consumer<RegistryFriendlyByteBuf> writeLight, boolean updates) {
+    Map<Heightmap.Types, long[]> heights, List<EntityRecord> entities, Consumer<RegistryFriendlyByteBuf> writeLight,
+    boolean updates, boolean modified, int surfaceMaxY) {
     int sectionBytes = 0;
     for (LevelChunkSection section : sections) {
       sectionBytes += section.getSerializedSize();
@@ -270,20 +276,27 @@ final class ChunkCodec {
         throw new IllegalStateException("Chunk packet has " + output.readableBytes() + " trailing bytes of " + bytes);
       }
       packet.setReady(true);
-      return updates ? snapshot(packet, buffer, lightStart, bytes) : new ChunkData(packet, bytes);
+      return updates ? snapshot(packet, buffer, lightStart, bytes, modified, surfaceMaxY)
+        : new ChunkData(packet, bytes, null, null, null, modified, surfaceMaxY);
     } finally {
       buffer.release();
     }
   }
 
   private static ChunkData snapshot(ClientboundLevelChunkWithLightPacket packet, ByteBuf buffer, int lightStart, int bytes) {
+    return snapshot(packet, buffer, lightStart, bytes, false, Integer.MAX_VALUE);
+  }
+
+  private static ChunkData snapshot(ClientboundLevelChunkWithLightPacket packet, ByteBuf buffer, int lightStart, int bytes,
+    boolean modified, int surfaceMaxY) {
     ByteBuffer terrain = fingerprint(buffer, 0, lightStart);
     ByteBuffer light = fingerprint(buffer, lightStart, bytes - lightStart);
     var signature = new ChunkData.Signature(terrain.getLong(), terrain.getLong(), terrain.getLong(), terrain.getLong(),
       light.getLong(), light.getLong(), light.getLong(), light.getLong(), bytes - lightStart);
     long key = PacketAccess.chunkKey(packet);
     return new ChunkData(packet, bytes, null, signature,
-      LightPacketAccess.packet(ChunkPos.getX(key), ChunkPos.getZ(key), PacketAccess.lightData(packet)));
+      LightPacketAccess.packet(ChunkPos.getX(key), ChunkPos.getZ(key), PacketAccess.lightData(packet)),
+      modified, surfaceMaxY);
   }
 
   private static ByteBuffer fingerprint(ByteBuf buffer, int offset, int size) {
@@ -339,7 +352,7 @@ final class ChunkCodec {
   }
 
   private static List<EntityRecord> diskBlockEntities(ServerLevel level, SerializableChunkData data,
-    LevelChunkSection[] sections, ChunkShell.Result shellResult, boolean stripContainers) {
+    LevelChunkSection[] sections, ChunkShell.Result shellResult, boolean stripContainers, boolean[] stripped) {
     List<EntityRecord> entities = new ArrayList<>();
     for (CompoundTag tag : data.blockEntities()) {
       BlockPos pos = BlockEntity.getPosFromTag(data.chunkPos(), tag);
@@ -349,9 +362,11 @@ final class ChunkCodec {
         continue;
       }
       if (!shellResult.keepBlock(pos.getX(), pos.getY(), pos.getZ())) {
+        stripped[0] = true;
         continue;
       }
       if (stripContainers && ChunkShell.isNonRenderedContainerId(tag.getStringOr("id", ""))) {
+        stripped[0] = true;
         continue;
       }
       var state = sections[sectionIndex].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
@@ -361,6 +376,7 @@ final class ChunkCodec {
       BlockEntity entity = BlockEntity.loadStatic(pos, state, tag, level.registryAccess());
       if (entity != null && entity.isValidBlockState(state)) {
         if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
+          stripped[0] = true;
           continue;
         }
         CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));

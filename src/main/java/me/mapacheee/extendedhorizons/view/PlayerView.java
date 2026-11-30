@@ -10,6 +10,7 @@ import me.mapacheee.extendedhorizons.chunk.ChunkSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.ChunkPos;
 import org.bukkit.Bukkit;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.craftbukkit.CraftWorld;
@@ -130,8 +131,10 @@ public final class PlayerView {
     boolean worldEnabled = (this.farState != null || distance > nativeDistance)
       && !this.settings.disabledWorlds().contains(world.getName());
     boolean enabled = distance > nativeDistance && worldEnabled;
+    int quantizedY = this.location.getBlockY() & ~7;
+    boolean spectator = this.player.getGameMode() == GameMode.SPECTATOR;
     ViewSnapshot next = new ViewSnapshot(world, this.location.getBlockX() >> 4, this.location.getBlockZ() >> 4,
-      nativeDistance, distance, direction, enabled);
+      nativeDistance, distance, direction, enabled, quantizedY, spectator);
     boolean sampleFar = this.farState != null && ++this.farTicks >= this.settings.farPlayers().updateTicks();
     boolean nativeRemoved = this.farState != null && this.stream.consumeNativePlayerRemoval();
     if (sampleFar) {

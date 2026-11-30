@@ -50,18 +50,20 @@ public record Config(
     farPlayers = farPlayers == null ? new FarPlayers(null, null, null, null, null) : farPlayers;
     chunkUpdates = chunkUpdates == null ? new ChunkUpdates(null, null) : chunkUpdates;
     antiXray = antiXray == null ? new AntiXray(null, null) : antiXray;
-    culling = culling == null ? new Culling(null, null) : culling;
+    culling = culling == null ? new Culling(null, null, null) : culling;
   }
 
   @ConfigSerializable
   public record Culling(
     @Setting("surface-shell") @OptionalNode SurfaceShell surfaceShell,
-    @Setting("underground-throttle") @OptionalNode UndergroundThrottle undergroundThrottle
+    @Setting("underground-throttle") @OptionalNode UndergroundThrottle undergroundThrottle,
+    @Setting("defer-native-promotion") @OptionalNode Boolean deferNativePromotion
   ) {
 
     public Culling {
       surfaceShell = surfaceShell == null ? new SurfaceShell(null, null) : surfaceShell;
       undergroundThrottle = undergroundThrottle == null ? new UndergroundThrottle(null, null) : undergroundThrottle;
+      deferNativePromotion = deferNativePromotion == null || deferNativePromotion;
     }
   }
 

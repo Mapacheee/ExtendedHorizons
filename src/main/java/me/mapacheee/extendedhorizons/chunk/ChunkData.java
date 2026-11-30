@@ -4,22 +4,31 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 
 public record ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, Revision revision,
-  Signature signature, ClientboundLightUpdatePacket lightPacket) {
+  Signature signature, ClientboundLightUpdatePacket lightPacket, boolean modified, int surfaceMaxY) {
 
   ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes) {
-    this(packet, bytes, null, null, null);
+    this(packet, bytes, null, null, null, false, Integer.MAX_VALUE);
   }
 
   public ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, Revision revision) {
-    this(packet, bytes, revision, null, null);
+    this(packet, bytes, revision, null, null, false, Integer.MAX_VALUE);
+  }
+
+  public ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, Revision revision,
+    Signature signature, ClientboundLightUpdatePacket lightPacket) {
+    this(packet, bytes, revision, signature, lightPacket, false, Integer.MAX_VALUE);
   }
 
   public boolean current() {
     return this.revision == null || this.revision.current;
   }
 
-  static final class Revision {
+  public static final class Revision {
     volatile boolean current = true;
+
+    public boolean isCurrent() {
+      return this.current;
+    }
   }
 
   public record Signature(long terrainA, long terrainB, long terrainC, long terrainD,

@@ -426,7 +426,8 @@ public final class ChunkSource implements AutoCloseable {
         this.pending.remove(job.key, job);
         if (!this.closed && !job.invalidated) {
           if (data != null && job.revision != null) {
-            data = new ChunkData(data.packet(), data.bytes(), job.revision, data.signature(), data.lightPacket());
+            data = new ChunkData(data.packet(), data.bytes(), job.revision, data.signature(), data.lightPacket(),
+              data.modified(), data.surfaceMaxY());
           }
           this.cache(job, data);
         }
