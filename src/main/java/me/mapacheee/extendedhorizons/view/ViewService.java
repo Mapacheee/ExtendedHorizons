@@ -72,9 +72,7 @@ public final class ViewService implements ExtendedHorizonsApi {
     }
     this.budget = new SendBudget(this.settings.globalBytesPerSecond());
     this.compression = new CompressionCache(this.settings.cacheBytes() / 4);
-    this.source = new ChunkSource(this.plugin, this.settings.workers(), this.settings.cacheBytes(),
-      this.settings.cacheTtlMillis(), this.settings.globalInFlight(), this.settings.chunkUpdates().enabled(),
-      this.settings.antiXray());
+    this.source = new ChunkSource(this.plugin, this.settings);
     if (this.settings.antiXray().enabled() && this.settings.antiXray().hiddenBlocks().isEmpty()) {
       this.plugin.getSLF4JLogger().warn("ExtendedHorizons Anti-Xray has no additional hidden blocks configured.");
     }
@@ -100,10 +98,17 @@ public final class ViewService implements ExtendedHorizonsApi {
       Channel channel = FarPlayerChannel.connection(connection);
       if (channel != null) {
         channel.eventLoop().execute(() -> {
-          if (this.source != null && channel.isActive() && channel.pipeline().get(FarPlayerChannel.NAME) == null) {
-            channel.pipeline().addBefore("packet_handler", FarPlayerChannel.NAME, new FarPlayerChannel());
-            this.farConnections.add(channel);
-            channel.closeFuture().addListener(ignored -> this.farConnections.remove(channel));
+          if (this.source != null && channel.isActive()) {
+            if (channel.pipeline().get(FarPlayerChannel.NAME) == null) {
+              channel.pipeline().addBefore("packet_handler", FarPlayerChannel.NAME, new FarPlayerChannel());
+              this.farConnections.add(channel);
+              channel.closeFuture().addListener(ignored -> this.farConnections.remove(channel));
+            }
+            if (this.settings != null && this.settings.disabledWorlds().isEmpty()
+              && channel.pipeline().get(LoginRadiusHandler.NAME) == null) {
+              channel.pipeline().addBefore("packet_handler", LoginRadiusHandler.NAME,
+                new LoginRadiusHandler(this.settings.distance()));
+            }
           }
         });
       }
@@ -129,8 +134,16 @@ public final class ViewService implements ExtendedHorizonsApi {
     if (this.source == null || !player.isOnline() || this.views.containsKey(playerId)) {
       return;
     }
+    boolean bedrock = BedrockPlayers.contains(player);
+    java.util.function.IntConsumer radiusSync = bedrock
+      ? radius -> {
+        if (this.plugin.isEnabled() && player.isOnline()) {
+          player.getScheduler().run(this.plugin, task -> BedrockPlayers.syncRenderDistance(player, radius), null);
+        }
+      }
+      : null;
     var stream = new ChunkStream(this.source, this.settings, this.metrics, this.budget, this.compression,
-      new LongOpenHashSet(player.getSentChunkKeys()), this.settings.chunkUpdates().enabled() && BedrockPlayers.contains(player));
+      new LongOpenHashSet(player.getSentChunkKeys()), this.settings.chunkUpdates().enabled() && bedrock, bedrock, radiusSync);
     PlayerView view = new PlayerView(this.plugin, this.source, this.settings, player, stream, this.farPlayers,
       this.permissions, () -> this.distanceLimit(playerId));
     view.start();

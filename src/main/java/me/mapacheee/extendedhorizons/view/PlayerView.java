@@ -9,8 +9,11 @@ import me.mapacheee.extendedhorizons.chunk.ChunkData;
 import me.mapacheee.extendedhorizons.chunk.ChunkSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.ChunkPos;
+import org.bukkit.Bukkit;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
@@ -33,6 +36,7 @@ public final class PlayerView {
   private final FarPlayerState farState;
   private final DistancePermissions permissions;
   private final IntSupplier distanceLimit;
+  private final UndergroundTracker underground = new UndergroundTracker();
   private final AtomicBoolean permissionsDirty = new AtomicBoolean(true);
   private int permissionDistance = -1;
   private long nextPermissionCheck;
@@ -46,6 +50,8 @@ public final class PlayerView {
   private double lastX;
   private double lastZ;
   private int farTicks;
+  private int undergroundTicks;
+  private boolean undergroundThrottled;
 
   PlayerView(Plugin plugin, ChunkSource source, Config settings, Player player, ChunkStream stream, FarPlayerIndex farIndex,
     DistancePermissions permissions, IntSupplier distanceLimit) {
@@ -82,6 +88,11 @@ public final class PlayerView {
     }
     this.player.getLocation(this.location);
     World world = this.location.getWorld();
+    if (world != this.lastWorld) {
+      this.underground.reset();
+      this.undergroundThrottled = false;
+      this.undergroundTicks = 0;
+    }
     if (this.permissions.enabled()) {
       boolean dirty = this.permissionsDirty.getAndSet(false);
       long now = this.permissions.eventDriven() ? 0 : System.nanoTime();
@@ -106,11 +117,24 @@ public final class PlayerView {
     nativeDistance = Math.min(nativeDistance, client);
     int distance = Math.min(this.permissions.enabled() ? this.permissionDistance : this.settings.distance(), client);
     distance = Math.min(distance, this.distanceLimit.getAsInt());
+    if (this.settings.culling().undergroundThrottle().enabled()) {
+      if (this.undergroundTicks == 0) {
+        boolean enclosed = this.isEnclosedUnderground(world);
+        this.undergroundThrottled = this.underground.update(enclosed, System.nanoTime(),
+          this.settings.culling().undergroundThrottle().delayNanos());
+      }
+      this.undergroundTicks = (this.undergroundTicks + 1) & 3;
+      if (this.undergroundThrottled) {
+        distance = Math.min(distance, nativeDistance);
+      }
+    }
     boolean worldEnabled = (this.farState != null || distance > nativeDistance)
       && !this.settings.disabledWorlds().contains(world.getName());
     boolean enabled = distance > nativeDistance && worldEnabled;
+    int quantizedY = this.location.getBlockY() & ~7;
+    boolean spectator = this.player.getGameMode() == GameMode.SPECTATOR;
     ViewSnapshot next = new ViewSnapshot(world, this.location.getBlockX() >> 4, this.location.getBlockZ() >> 4,
-      nativeDistance, distance, direction, enabled);
+      nativeDistance, distance, direction, enabled, quantizedY, spectator);
     boolean sampleFar = this.farState != null && ++this.farTicks >= this.settings.farPlayers().updateTicks();
     boolean nativeRemoved = this.farState != null && this.stream.consumeNativePlayerRemoval();
     if (sampleFar) {
@@ -134,6 +158,35 @@ public final class PlayerView {
     }
   }
 
+  private boolean isEnclosedUnderground(World world) {
+    if (((CraftWorld) world).getHandle().dimensionType().hasCeiling()) {
+      return false;
+    }
+    int bx = this.location.getBlockX();
+    int by = this.location.getBlockY();
+    int bz = this.location.getBlockZ();
+    int maxY = world.getMaxHeight() - 1;
+    int minY = world.getMinHeight();
+    int feetY = Math.clamp(by, minY, maxY);
+    int eyeY = Math.clamp(by + 1, minY, maxY);
+    if (world.getBlockAt(bx, feetY, bz).getLightFromSky() > 0
+      || world.getBlockAt(bx, eyeY, bz).getLightFromSky() > 0) {
+      return false;
+    }
+    if (hasSkyLightAt(world, bx + 2, eyeY, bz) || hasSkyLightAt(world, bx - 2, eyeY, bz)
+      || hasSkyLightAt(world, bx, eyeY, bz + 2) || hasSkyLightAt(world, bx, eyeY, bz - 2)) {
+      return false;
+    }
+    return by < world.getHighestBlockYAt(bx, bz) - 4;
+  }
+
+  private static boolean hasSkyLightAt(World world, int x, int y, int z) {
+    int cx = x >> 4;
+    int cz = z >> 4;
+    return Bukkit.isOwnedByCurrentRegion(world, cx, cz) && world.isChunkLoaded(cx, cz)
+      && world.getBlockAt(x, y, z).getLightFromSky() > 0;
+  }
+
   ViewDistance viewDistance() {
     ViewSnapshot snapshot = this.lastPublished;
     return snapshot == null || this.closed.get() ? null : new ViewDistance(snapshot.nativeDistance(),
@@ -142,6 +195,9 @@ public final class PlayerView {
 
   public void teleport(World world, int x, int z) {
     this.permissionsChanged();
+    this.underground.reset();
+    this.undergroundThrottled = false;
+    this.undergroundTicks = 0;
     if (this.farState != null) {
       this.farState.reset();
       this.farCandidates.set(null);

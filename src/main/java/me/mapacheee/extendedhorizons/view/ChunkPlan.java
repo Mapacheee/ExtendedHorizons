@@ -30,7 +30,19 @@ final class ChunkPlan {
   }
 
   private void addDifference(ViewSnapshot from, ViewSnapshot subtract, int radius, boolean nativeDisk) {
-    for (int dz = -radius; dz <= radius; dz++) {
+    int stepX = from.x() - subtract.x();
+    int stepZ = from.z() - subtract.z();
+    if (Math.abs(stepX) <= 1 && Math.abs(stepZ) <= 1 && (stepX != 0 || stepZ != 0)) {
+      long[] precomputed = ChunkOrder.moveOffsets(radius, stepX, stepZ, nativeDisk);
+      int baseX = from.x();
+      int baseZ = from.z();
+      for (long offset : precomputed) {
+        this.add(PacketAccess.chunkKey(baseX + ChunkPos.getX(offset), baseZ + ChunkPos.getZ(offset)));
+      }
+      return;
+    }
+    int span = nativeDisk ? radius + 1 : radius;
+    for (int dz = -span; dz <= span; dz++) {
       int z = from.z() + dz;
       int width = extent(radius, dz, nativeDisk);
       int other = extent(radius, z - subtract.z(), nativeDisk);
@@ -45,12 +57,21 @@ final class ChunkPlan {
     }
   }
 
-  private static int extent(int radius, int z, boolean nativeDisk) {
+  static int extent(int radius, int z, boolean nativeDisk) {
+    if (nativeDisk) {
+      int limit = radius + 1;
+      if (Math.abs(z) > limit) {
+        return -1;
+      }
+      int inner = Math.max(0, Math.abs(z) - 2);
+      int rem = radius * radius - 1 - inner * inner;
+      if (rem < 0) {
+        return -1;
+      }
+      return Math.min(limit, 2 + (int) Math.sqrt(rem));
+    }
     if (Math.abs(z) > radius) {
       return -1;
-    }
-    if (nativeDisk) {
-      return (int) Math.sqrt(radius * radius - z * z);
     }
     int inner = Math.max(0, Math.abs(z) - 1);
     return 1 + (int) Math.sqrt(radius * radius - 1 - inner * inner);

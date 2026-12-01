@@ -44,7 +44,7 @@ class ChunkCompressionTest {
       var compression = new ChunkCompression(cache, metrics, true);
       var packet = emptyChunk();
       var light = LightPacketAccess.packet(0, 0, PacketAccess.lightData(packet));
-      var data = new ChunkData(packet, 4096, null, null, light);
+      var data = new ChunkData(packet, 4096, null, null, light, false, Integer.MAX_VALUE);
 
       int first = writeAndCheckSize(channel, ctx, compression, data, false);
       assertTrue(first < data.bytes());
