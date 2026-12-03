@@ -20,6 +20,17 @@ public final class SendBudget {
   }
 
   public synchronized boolean take(int bytes, long now) {
+    return this.takeLocal(bytes, now);
+  }
+
+  public synchronized void refund(int bytes) {
+    this.refundLocal(bytes);
+  }
+
+  /**
+   * Unsynchronized fast path for single-threaded (EventLoop-confined) per-player budgets.
+   */
+  boolean takeLocal(int bytes, long now) {
     this.refill(now);
     if (this.available < Math.min(bytes, this.burst)) {
       return false;
@@ -28,7 +39,7 @@ public final class SendBudget {
     return true;
   }
 
-  public synchronized void refund(int bytes) {
+  void refundLocal(int bytes) {
     this.available = Math.min(this.burst, this.available + bytes);
   }
 

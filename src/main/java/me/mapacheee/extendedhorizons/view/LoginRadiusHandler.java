@@ -4,6 +4,7 @@ import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.util.AttributeKey;
+import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import net.minecraft.network.protocol.common.ServerboundClientInformationPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundSetChunkCacheRadiusPacket;
@@ -43,20 +44,7 @@ final class LoginRadiusHandler extends ChannelDuplexHandler {
     if (message instanceof ClientboundLoginPacket login) {
       int target = Math.min(this.configuredDistance, this.clientViewDistance);
       if (target > login.chunkRadius()) {
-        message = new ClientboundLoginPacket(
-          login.playerId(),
-          login.hardcore(),
-          login.levels(),
-          login.maxPlayers(),
-          target,
-          login.simulationDistance(),
-          login.reducedDebugInfo(),
-          login.showDeathScreen(),
-          login.doLimitedCrafting(),
-          login.commonPlayerSpawnInfo(),
-          login.onlineMode(),
-          login.enforcesSecureChat()
-        );
+        message = PacketAccess.withChunkRadius(login, target);
         this.appliedRadius = target;
         ctx.channel().attr(INITIAL_RADIUS).set(target);
       }

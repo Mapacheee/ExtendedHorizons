@@ -14,18 +14,13 @@ import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.PacketBundleUnpacker;
 import net.minecraft.network.PacketEncoder;
 import net.minecraft.network.VarInt;
-import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
-import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
-import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
-import net.minecraft.network.protocol.game.ClientboundBundlePacket;
-import net.minecraft.network.protocol.game.ClientboundChunksBiomesPacket;
-import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
-import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
-import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.util.profiling.jfr.JvmProfiler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 
 final class ChunkCompression extends ChannelOutboundHandlerAdapter {
 
@@ -59,6 +54,7 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
   private long position;
   private Object sharedPacket;
   private ChannelHandlerContext encoder;
+  private ChannelHandlerContext compressor;
   private int packetId = -1;
 
   ChunkCompression(CompressionCache cache, ViewMetrics metrics, boolean reuseEncodedChunks) {
@@ -67,15 +63,17 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     this.reuseEncodedChunks = reuseEncodedChunks;
   }
 
-  void writeChunk(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket packet, ChannelPromise promise) {
-    this.writeChunk(ctx, packet, promise, false);
-  }
-
-  void writeChunk(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket packet, ChannelPromise promise, boolean deduplicate) {
-    this.writeChunk(ctx, packet, promise, deduplicate, false);
+  void writeChunk(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket packet, long key, ChannelPromise promise,
+    boolean deduplicate) {
+    this.writeChunk(ctx, packet, key, promise, deduplicate, false);
   }
 
   int writeTerrain(ChannelHandlerContext ctx, ChunkData data, ChannelPromise promise, boolean lightOnly,
+    boolean deduplicate, int uncompressedBytes) {
+    return this.writeTerrain(ctx, PacketAccess.chunkKey(data.packet()), data, promise, lightOnly, deduplicate, uncompressedBytes);
+  }
+
+  int writeTerrain(ChannelHandlerContext ctx, long key, ChunkData data, ChannelPromise promise, boolean lightOnly,
     boolean deduplicate, int uncompressedBytes) {
     ChannelPromise previousWrite = this.measuredWrite;
     int previousBytes = this.measuredBytes;
@@ -83,10 +81,10 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     this.measuredBytes = -1;
     try {
       if (lightOnly) {
-        this.invalidate(data.lightPacket());
+        this.forget(key);
         ctx.write(data.lightPacket(), promise);
       } else {
-        this.writeChunk(ctx, data.packet(), promise, deduplicate, true);
+        this.writeChunk(ctx, data.packet(), key, promise, deduplicate, true);
       }
       if (promise.isDone() && !promise.isSuccess()) {
         return 0;
@@ -105,14 +103,14 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     }
   }
 
-  private void writeChunk(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket packet, ChannelPromise promise,
+  private void writeChunk(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket packet, long key, ChannelPromise promise,
     boolean deduplicate, boolean shared) {
     var pipeline = ctx.pipeline();
     ChannelHandlerContext compressor = pipeline.context("compress");
     ChannelHandlerContext encoder = pipeline.context("encoder");
     if (compressor == null || !(compressor.handler() instanceof CompressionEncoder)
       || encoder == null || !compressor.executor().inEventLoop() || !encoder.executor().inEventLoop()) {
-      this.forget(PacketAccess.chunkKey(packet));
+      this.forget(key);
       ctx.write(packet, promise);
       return;
     }
@@ -120,8 +118,9 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
       pipeline.addBefore("compress", "extendedhorizons_compressed", this.capture);
       pipeline.addAfter("compress", "extendedhorizons_compression", this);
     }
-    if (this.encoder != encoder) {
+    if (this.encoder != encoder || this.compressor != compressor) {
       this.encoder = encoder;
+      this.compressor = compressor;
       this.packetId = -1;
     }
     boolean canonical = this.reuseEncodedChunks && shared && !ENCODER_LOGGER.isDebugEnabled()
@@ -129,7 +128,6 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     if (this.reuseEncodedChunks && shared && !canonical) {
       this.cache.forgetPacket(packet);
     }
-    long key = PacketAccess.chunkKey(packet);
     if (canonical && this.packetId >= 0) {
       var lookup = this.cache.lookup(packet, ((CompressionEncoder) compressor.handler()).getThreshold(), this.packetId);
       if (lookup != null) {
@@ -165,29 +163,66 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
       || encoder.handler().getClass() != PacketEncoder.class) {
       return false;
     }
-    var pipeline = ctx.pipeline();
-    var names = pipeline.names();
-    int index = names.indexOf(compressor.name()) + 1;
-    if (index <= 0 || index + 2 >= names.size() || pipeline.get(names.get(index++)) != this
-      || pipeline.get(names.get(index++)) != encoder.handler()) {
+    return this.canonicalOrder(ctx, compressor, encoder);
+  }
+
+  boolean canonicalOrder(ChannelHandlerContext ctx, ChannelHandlerContext compressor, ChannelHandlerContext encoder) {
+    VarHandle nextHandle = PipelineWalk.NEXT;
+    if (nextHandle != null && PipelineWalk.CONTEXT_CLASS.isInstance(compressor)) {
+      Object node = nextHandle.getVolatile(compressor);
+      if (node == null || ((ChannelHandlerContext) node).handler() != this) {
+        return false;
+      }
+      node = nextHandle.getVolatile(node);
+      if (node != encoder) {
+        return false;
+      }
+      for (node = nextHandle.getVolatile(node); node != null; node = nextHandle.getVolatile(node)) {
+        if (node == ctx) {
+          return true;
+        }
+        ChannelHandlerContext current = (ChannelHandlerContext) node;
+        var handler = current.handler();
+        if (handler == null || !isAllowedBetweenEncoderAndStream(current.name(), handler)) {
+          return false;
+        }
+      }
       return false;
     }
-    for (; index < names.size(); index++) {
-      var handler = pipeline.get(names.get(index));
-      if (handler == ctx.handler()) {
-        return true;
-      }
-      if (handler == null) {
-        return false;
-      }
-      Class<?> type = handler.getClass();
-      if (type != PacketBundleUnpacker.class && type != FarPlayerChannel.class
-        && !(names.get(index).equals("hackfix") && type.getEnclosingClass() == Connection.class
-          && type.getSuperclass() == ChannelOutboundHandlerAdapter.class)) {
-        return false;
+    int stage = 0; // 0=seeking compress, 1=expect this, 2=expect encoder, 3=between encoder and ctx
+    for (var entry : ctx.pipeline()) {
+      var handler = entry.getValue();
+      if (stage == 0) {
+        if (handler == compressor.handler()) {
+          stage = 1;
+        }
+      } else if (stage == 1) {
+        if (handler != this) {
+          return false;
+        }
+        stage = 2;
+      } else if (stage == 2) {
+        if (handler != encoder.handler()) {
+          return false;
+        }
+        stage = 3;
+      } else {
+        if (handler == ctx.handler()) {
+          return true;
+        }
+        if (handler == null || !isAllowedBetweenEncoderAndStream(entry.getKey(), handler)) {
+          return false;
+        }
       }
     }
     return false;
+  }
+
+  private static boolean isAllowedBetweenEncoderAndStream(String name, Object handler) {
+    Class<?> type = handler.getClass();
+    return type == PacketBundleUnpacker.class || type == FarPlayerChannel.class
+      || ("hackfix".equals(name) && type.getEnclosingClass() == Connection.class
+        && type.getSuperclass() == ChannelOutboundHandlerAdapter.class);
   }
 
   @Override
@@ -196,12 +231,15 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
       ctx.write(message, promise);
       return;
     }
-    ChannelHandlerContext compressor = ctx.pipeline().context("compress");
-    if (compressor == null || !(compressor.handler() instanceof CompressionEncoder encoder)) {
+    ChannelHandlerContext compressor = this.compressor;
+    if (compressor == null || compressor.isRemoved()) {
+      compressor = ctx.pipeline().context("compress");
+    }
+    if (compressor == null || !(compressor.handler() instanceof CompressionEncoder compressionEncoder)) {
       ctx.write(message, promise);
       return;
     }
-    CompressionCache.Lookup lookup = this.cache.lookup(source, encoder.getThreshold());
+    CompressionCache.Lookup lookup = this.cache.lookup(source, compressionEncoder.getThreshold());
     this.packetId = packetId(source);
     if (this.sharedPacket != null) {
       this.cache.remember(this.sharedPacket, this.packetId, lookup.key());
@@ -287,23 +325,6 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     throw new IllegalStateException("Invalid chunk packet ID");
   }
 
-  void invalidate(Object packet) {
-    if (packet instanceof ClientboundBlockUpdatePacket update) {
-      this.forget(PacketAccess.chunkKey(update.getPos().getX() >> 4, update.getPos().getZ() >> 4));
-    } else if (packet instanceof ClientboundBlockEntityDataPacket update) {
-      this.forget(PacketAccess.chunkKey(update.getPos().getX() >> 4, update.getPos().getZ() >> 4));
-    } else if (packet instanceof ClientboundLightUpdatePacket update) {
-      this.forget(PacketAccess.chunkKey(update));
-    } else if (packet instanceof ClientboundSectionBlocksUpdatePacket update) {
-      update.runUpdates((pos, state) -> this.forget(PacketAccess.chunkKey(pos.getX() >> 4, pos.getZ() >> 4)));
-    } else if (packet instanceof ClientboundChunksBiomesPacket || packet instanceof ClientboundExplodePacket
-      || packet instanceof ClientboundBlockEventPacket) {
-      this.clear();
-    } else if (packet instanceof ClientboundBundlePacket bundle) {
-      bundle.subPackets().forEach(this::invalidate);
-    }
-  }
-
   void forget(long key) {
     this.delivered.remove(key);
   }
@@ -320,6 +341,8 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     if (pipeline.context(this.capture) != null) {
       pipeline.remove(this.capture);
     }
+    this.compressor = null;
+    this.encoder = null;
   }
 
   private static final class Delivery {
@@ -328,6 +351,24 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
 
     private Delivery(CompressionCache.Key key) {
       this.key = key;
+    }
+  }
+
+  private static final class PipelineWalk {
+    private static final Class<?> CONTEXT_CLASS;
+    private static final VarHandle NEXT;
+
+    static {
+      Class<?> cls = null;
+      VarHandle handle = null;
+      try {
+        cls = Class.forName("io.netty.channel.AbstractChannelHandlerContext");
+        var lookup = MethodHandles.privateLookupIn(cls, MethodHandles.lookup());
+        handle = lookup.findVarHandle(cls, "next", cls);
+      } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+      }
+      CONTEXT_CLASS = cls;
+      NEXT = handle;
     }
   }
 }

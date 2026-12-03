@@ -1,10 +1,12 @@
 package me.mapacheee.extendedhorizons.compat;
 
+import io.netty.buffer.PooledByteBufAllocator;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
-import io.netty.buffer.PooledByteBufAllocator;
 
+import java.lang.invoke.CallSite;
+import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -13,67 +15,39 @@ import java.util.List;
 
 public final class LightPacketAccess {
 
-  private static final MethodHandle LEGACY_WRITE = legacyWriter();
-  private static final MethodHandle PACKET_CONSTRUCTOR = packetConstructor();
-
-  private LightPacketAccess() {}
-
-  public static boolean copiesData() {
-    return PACKET_CONSTRUCTOR == null;
-  }
-
-  public static ClientboundLightUpdatePacket packet(int x, int z, ClientboundLightUpdatePacketData data) {
-    if (PACKET_CONSTRUCTOR != null) {
-      try {
-        return (ClientboundLightUpdatePacket) PACKET_CONSTRUCTOR.invokeExact(x, z, data);
-      } catch (Throwable failure) {
-        throw new IllegalStateException("Cannot construct light update", failure);
-      }
-    }
+  private static final LightWriter WRITER = resolveWriter();
+  private static final RawLightWriter RAW_WRITER = resolveRawWriter();
+  private static final LightPacketFactory FALLBACK_FACTORY = (x, z, data) -> {
     var buffer = new FriendlyByteBuf(PooledByteBufAllocator.DEFAULT.directBuffer(4096, 8 * 1024 * 1024));
     try {
       buffer.writeVarInt(x);
       buffer.writeVarInt(z);
-      write(buffer, data);
+      WRITER.write(buffer, data);
       return ClientboundLightUpdatePacket.STREAM_CODEC.decode(buffer);
     } finally {
       buffer.release();
     }
+  };
+  private static final LightPacketFactory PACKET_FACTORY = resolvePacketFactory();
+  private static final boolean COPIES_DATA = PACKET_FACTORY == FALLBACK_FACTORY;
+
+  private LightPacketAccess() {}
+
+  public static boolean copiesData() {
+    return COPIES_DATA;
   }
 
-  private static MethodHandle packetConstructor() {
-    try {
-      return MethodHandles.publicLookup().findConstructor(ClientboundLightUpdatePacket.class,
-        MethodType.methodType(void.class, int.class, int.class, ClientboundLightUpdatePacketData.class));
-    } catch (NoSuchMethodException | IllegalAccessException ignored) {
-      return null;
-    }
+  public static ClientboundLightUpdatePacket packet(int x, int z, ClientboundLightUpdatePacketData data) {
+    return PACKET_FACTORY.create(x, z, data);
   }
 
   public static void write(FriendlyByteBuf output, ClientboundLightUpdatePacketData light) {
-    if (LEGACY_WRITE == null) {
-      ClientboundLightUpdatePacketData.STREAM_CODEC.encode(output, light);
-      return;
-    }
-    try {
-      LEGACY_WRITE.invokeExact(light, output);
-    } catch (Throwable failure) {
-      throw new IllegalStateException("Cannot encode chunk light", failure);
-    }
+    WRITER.write(output, light);
   }
 
   public static void write(FriendlyByteBuf output, BitSet sky, BitSet block, BitSet emptySky, BitSet emptyBlock,
     List<byte[]> skyUpdates, List<byte[]> blockUpdates) {
-    if (LEGACY_WRITE == null) {
-      write(output, new ClientboundLightUpdatePacketData(sky, block, emptySky, emptyBlock, skyUpdates, blockUpdates));
-      return;
-    }
-    output.writeBitSet(sky);
-    output.writeBitSet(block);
-    output.writeBitSet(emptySky);
-    output.writeBitSet(emptyBlock);
-    writeLayers(output, skyUpdates);
-    writeLayers(output, blockUpdates);
+    RAW_WRITER.write(output, sky, block, emptySky, emptyBlock, skyUpdates, blockUpdates);
   }
 
   private static void writeLayers(FriendlyByteBuf output, List<byte[]> layers) {
@@ -84,14 +58,84 @@ public final class LightPacketAccess {
     }
   }
 
-  private static MethodHandle legacyWriter() {
+  private static LightPacketFactory resolvePacketFactory() {
+    var lookup = MethodHandles.lookup();
     try {
-      return MethodHandles.publicLookup().findVirtual(ClientboundLightUpdatePacketData.class, "write",
-        MethodType.methodType(void.class, FriendlyByteBuf.class));
-    } catch (NoSuchMethodException ignored) {
-      return null;
-    } catch (IllegalAccessException failure) {
-      throw new IllegalStateException("Cannot access chunk light writer", failure);
+      MethodType ctorType = MethodType.methodType(void.class, int.class, int.class, ClientboundLightUpdatePacketData.class);
+      MethodHandle target = lookup.findConstructor(ClientboundLightUpdatePacket.class, ctorType);
+      MethodType invoked = ctorType.changeReturnType(ClientboundLightUpdatePacket.class);
+      CallSite site = LambdaMetafactory.metafactory(
+        lookup,
+        "create",
+        MethodType.methodType(LightPacketFactory.class),
+        invoked,
+        target,
+        invoked
+      );
+      return (LightPacketFactory) site.getTarget().invokeExact();
+    } catch (Throwable ignored) {
+      return FALLBACK_FACTORY;
     }
+  }
+
+  private static LightWriter resolveWriter() {
+    var lookup = MethodHandles.lookup();
+    try {
+      MethodHandle target = lookup.findVirtual(ClientboundLightUpdatePacketData.class, "write",
+        MethodType.methodType(void.class, FriendlyByteBuf.class));
+      MethodType invoked = MethodType.methodType(void.class, ClientboundLightUpdatePacketData.class, FriendlyByteBuf.class);
+      CallSite site = LambdaMetafactory.metafactory(
+        lookup,
+        "write",
+        MethodType.methodType(LegacyLightWriter.class),
+        invoked,
+        target,
+        invoked
+      );
+      LegacyLightWriter legacy = (LegacyLightWriter) site.getTarget().invokeExact();
+      return (output, light) -> legacy.write(light, output);
+    } catch (Throwable ignored) {
+      return ClientboundLightUpdatePacketData.STREAM_CODEC::encode;
+    }
+  }
+
+  private static RawLightWriter resolveRawWriter() {
+    try {
+      MethodHandles.publicLookup().findVirtual(ClientboundLightUpdatePacketData.class, "write",
+        MethodType.methodType(void.class, FriendlyByteBuf.class));
+      return (output, sky, block, emptySky, emptyBlock, skyUpdates, blockUpdates) -> {
+        output.writeBitSet(sky);
+        output.writeBitSet(block);
+        output.writeBitSet(emptySky);
+        output.writeBitSet(emptyBlock);
+        writeLayers(output, skyUpdates);
+        writeLayers(output, blockUpdates);
+      };
+    } catch (NoSuchMethodException | IllegalAccessException ignored) {
+      return (output, sky, block, emptySky, emptyBlock, skyUpdates, blockUpdates) ->
+        ClientboundLightUpdatePacketData.STREAM_CODEC.encode(output,
+          new ClientboundLightUpdatePacketData(sky, block, emptySky, emptyBlock, skyUpdates, blockUpdates));
+    }
+  }
+
+  @FunctionalInterface
+  private interface LightPacketFactory {
+    ClientboundLightUpdatePacket create(int x, int z, ClientboundLightUpdatePacketData data);
+  }
+
+  @FunctionalInterface
+  private interface LightWriter {
+    void write(FriendlyByteBuf output, ClientboundLightUpdatePacketData light);
+  }
+
+  @FunctionalInterface
+  private interface LegacyLightWriter {
+    void write(ClientboundLightUpdatePacketData light, FriendlyByteBuf output);
+  }
+
+  @FunctionalInterface
+  private interface RawLightWriter {
+    void write(FriendlyByteBuf output, BitSet sky, BitSet block, BitSet emptySky, BitSet emptyBlock,
+      List<byte[]> skyUpdates, List<byte[]> blockUpdates);
   }
 }

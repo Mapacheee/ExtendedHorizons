@@ -21,7 +21,6 @@ import org.bukkit.plugin.Plugin;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -48,8 +47,8 @@ public final class ChunkSource implements AutoCloseable {
   private final LongAdder recoveredLight = new LongAdder();
   private final long maxCacheBytes;
   private final long ttlNanos;
-  private final Map<Key, Entry> cache = new LinkedHashMap<>(256, 0.75f, true);
-  private final Map<Key, Job> pending = new HashMap<>();
+  private final Cache<Key, Entry> cache;
+  private final ConcurrentHashMap<Key, Job> pending = new ConcurrentHashMap<>();
   private final Map<Key, ChunkData.Revision> revisions;
   private final Cache<ChunkData.Signature, ChunkData> updateBaselines;
   private final Set<Block> hiddenBlocks;
@@ -63,9 +62,9 @@ public final class ChunkSource implements AutoCloseable {
   private final LongAdder unavailable = new LongAdder();
   private final LongAdder failures = new LongAdder();
   private final LongAdder throttled = new LongAdder();
+  private final LongAdder cacheBytes = new LongAdder();
   private final AtomicLong nextWarning = new AtomicLong();
   private final AtomicInteger active = new AtomicInteger();
-  private long cacheBytes;
   private volatile boolean closed;
 
   public ChunkSource(Plugin plugin, Config settings) {
@@ -82,6 +81,16 @@ public final class ChunkSource implements AutoCloseable {
     Config.AntiXray antiXray = settings.antiXray();
     this.maxCacheBytes = settings.cacheBytes();
     this.ttlNanos = TimeUnit.MILLISECONDS.toNanos(settings.cacheTtlMillis());
+    this.cache = CacheBuilder.newBuilder()
+      .maximumWeight(this.maxCacheBytes)
+      .weigher((Key k, Entry e) -> e.weight())
+      .removalListener(notification -> {
+        Entry removed = (Entry) notification.getValue();
+        if (removed != null) {
+          this.cacheBytes.add(-removed.weight());
+        }
+      })
+      .build();
     this.hiddenBlocks = antiXray.enabled() ? antiXray.blocks() : Set.of();
     this.surfaceShell = settings.culling().surfaceShell().enabled();
     this.stripNonRenderedContainers = this.surfaceShell && settings.culling().surfaceShell().stripNonRenderedContainers();
@@ -121,17 +130,24 @@ public final class ChunkSource implements AutoCloseable {
     }
     boolean shelled = allowShell && this.surfaceShell;
     Key key = new Key(world.getUID(), x, z, shelled);
-    Entry cached;
+    // Lock-free fast path for cache hits.
+    Entry cached = this.cache.getIfPresent(key);
+    if (cached != null) {
+      if (System.nanoTime() < cached.expires()) {
+        this.hits.increment();
+        return CompletableFuture.completedFuture(cached.data());
+      }
+      this.cache.asMap().remove(key, cached);
+    }
     Job job = null;
     boolean start = false;
     synchronized (this) {
       if (this.closed) {
         return CompletableFuture.completedFuture(null);
       }
-      cached = this.cache.get(key);
+      cached = this.cache.getIfPresent(key);
       if (cached != null && System.nanoTime() >= cached.expires()) {
-        this.cache.remove(key);
-        this.cacheBytes -= cached.weight();
+        this.cache.asMap().remove(key, cached);
         cached = null;
       }
       if (cached == null) {
@@ -269,7 +285,7 @@ public final class ChunkSource implements AutoCloseable {
     if (revision != null) {
       revision.current = false;
     }
-    this.removeCached(key);
+    this.cache.invalidate(key);
     if (previous != null) {
       previous.invalidated = true;
     }
@@ -503,50 +519,47 @@ public final class ChunkSource implements AutoCloseable {
     // also picks up regions written externally without a Bukkit event.
     long duration = data != null ? this.ttlNanos : TimeUnit.SECONDS.toNanos(job.diskUnavailable ? 15 : 1);
     Entry entry = new Entry(data, System.nanoTime() + duration);
-    Entry previous = this.cache.put(job.key, entry);
-    this.cacheBytes += entry.weight() - (previous == null ? 0 : previous.weight());
-    var iterator = this.cache.entrySet().iterator();
-    while (this.cacheBytes > this.maxCacheBytes && iterator.hasNext()) {
-      this.cacheBytes -= iterator.next().getValue().weight();
-      iterator.remove();
+    if (entry.weight() <= this.maxCacheBytes) {
+      this.cacheBytes.add(entry.weight());
+      this.cache.put(job.key, entry);
+    } else {
+      this.cache.invalidate(job.key);
     }
   }
 
   public void invalidate(World world, int x, int z) {
     UUID worldId = world.getUID();
-    this.invalidate(new Key(worldId, x, z, false));
-    if (this.surfaceShell) {
-      this.invalidate(new Key(worldId, x, z, true));
+    Key rawKey = new Key(worldId, x, z, false);
+    this.cache.invalidate(rawKey);
+    Key shelledKey = this.surfaceShell ? new Key(worldId, x, z, true) : null;
+    if (shelledKey != null) {
+      this.cache.invalidate(shelledKey);
+    }
+    Job rawJob = this.pending.get(rawKey);
+    Job shelledJob = shelledKey != null ? this.pending.get(shelledKey) : null;
+    if (rawJob == null && shelledJob == null) {
+      return;
+    }
+    synchronized (this) {
+      invalidatePending(this.pending.get(rawKey));
+      if (shelledKey != null) {
+        invalidatePending(this.pending.get(shelledKey));
+      }
     }
   }
 
-  private synchronized void invalidate(Key key) {
-    this.removeCached(key);
-    Job job = this.pending.get(key);
+  private static void invalidatePending(Job job) {
     if (job != null && job.refreshWorld == null && !job.recoveringLight) {
       job.invalidated = true;
-    }
-  }
-
-  private void removeCached(Key key) {
-    Entry entry = this.cache.remove(key);
-    if (entry != null) {
-      this.cacheBytes -= entry.weight();
     }
   }
 
   public void invalidate(World world) {
     this.masks.remove(((CraftWorld) world).getHandle());
     UUID id = world.getUID();
+    this.cache.asMap().keySet().removeIf(key -> key.world().equals(id));
     var cancelled = new ArrayList<Job>();
     synchronized (this) {
-      this.cache.entrySet().removeIf(entry -> {
-        if (entry.getKey().world().equals(id)) {
-          this.cacheBytes -= entry.getValue().weight();
-          return true;
-        }
-        return false;
-      });
       this.pending.forEach((key, job) -> {
         if (key.world().equals(id)) {
           job.invalidated = true;
@@ -560,15 +573,10 @@ public final class ChunkSource implements AutoCloseable {
   }
 
   public Map<String, Long> stats() {
-    long bytes;
-    long entries;
-    synchronized (this) {
-      bytes = this.cacheBytes;
-      entries = this.cache.size();
-    }
+    this.cache.cleanUp();
     var stats = new HashMap<>(Map.ofEntries(
-      Map.entry("cacheBytes", bytes),
-      Map.entry("cacheEntries", entries),
+      Map.entry("cacheBytes", Math.max(0L, this.cacheBytes.sum())),
+      Map.entry("cacheEntries", this.cache.size()),
       Map.entry("cacheHits", this.hits.sum()),
       Map.entry("sharedReads", this.shared.sum()),
       Map.entry("diskReads", this.reads.sum()),
@@ -589,8 +597,8 @@ public final class ChunkSource implements AutoCloseable {
     Job[] jobs;
     synchronized (this) {
       this.closed = true;
-      this.cache.clear();
-      this.cacheBytes = 0;
+      this.cache.invalidateAll();
+      this.cacheBytes.reset();
       jobs = this.pending.values().toArray(Job[]::new);
     }
     for (Job job : jobs) {

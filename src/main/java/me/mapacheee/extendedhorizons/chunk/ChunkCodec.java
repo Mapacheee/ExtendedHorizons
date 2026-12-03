@@ -42,9 +42,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
-import java.nio.ByteBuffer;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 
 final class ChunkCodec {
 
@@ -53,16 +50,11 @@ final class ChunkCodec {
   private static final int STARLIGHT_STATE_UNINIT = 1;
   private static final int STARLIGHT_STATE_INIT = 2;
   private static final int STARLIGHT_STATE_HIDDEN = 3;
+  private static final long HASH_C1 = 0x87c37b91114253d5L;
+  private static final long HASH_C2 = 0x4cf5ad432745937fL;
   private static final DataLayer EMPTY_LIGHT = new DataLayer();
   private static final DataLayer FULL_SKY_LIGHT = fullSkyLight();
   private static final Map<ServerLevel, EmptyTemplate[]> EMPTY_TEMPLATES = new MapMaker().weakKeys().makeMap();
-  private static final ThreadLocal<MessageDigest> DIGEST = ThreadLocal.withInitial(() -> {
-    try {
-      return MessageDigest.getInstance("SHA-256");
-    } catch (NoSuchAlgorithmException exception) {
-      throw new IllegalStateException(exception);
-    }
-  });
 
   private ChunkCodec() {
   }
@@ -227,7 +219,23 @@ final class ChunkCodec {
     }
     var lightEngine = level.getChunkSource().getLightEngine();
     var packet = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null, false);
-    ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(4096, updates ? MAX_PACKET_BYTES * 2 : MAX_PACKET_BYTES);
+    if (!updates) {
+      var readBuf = PacketAccess.chunkData(packet).getReadBuffer();
+      int sectionBytes;
+      try {
+        sectionBytes = readBuf.readableBytes();
+      } finally {
+        readBuf.release();
+      }
+      var light = PacketAccess.lightData(packet);
+      int estimatedLight = PacketAccess.lightSectionCount(light) * 2050 + 64;
+      int bytes = sectionBytes + estimatedLight + 512;
+      if (bytes > MAX_PACKET_BYTES) {
+        throw new IllegalStateException("Chunk packet exceeds " + MAX_PACKET_BYTES + " bytes");
+      }
+      return new ChunkData(packet, bytes);
+    }
+    ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(4096, MAX_PACKET_BYTES * 2);
     try {
       var output = new RegistryFriendlyByteBuf(buffer, level.registryAccess());
       ClientboundLevelChunkWithLightPacket.STREAM_CODEC.encode(output, packet);
@@ -235,7 +243,7 @@ final class ChunkCodec {
       if (bytes > MAX_PACKET_BYTES) {
         throw new IllegalStateException("Chunk packet exceeds " + MAX_PACKET_BYTES + " bytes");
       }
-      if (!updates || !packet.getExtraPackets().isEmpty()) {
+      if (!packet.getExtraPackets().isEmpty()) {
         return new ChunkData(packet, bytes);
       }
       LightPacketAccess.write(output, PacketAccess.lightData(packet));
@@ -463,23 +471,146 @@ final class ChunkCodec {
 
   private static ChunkData snapshot(ClientboundLevelChunkWithLightPacket packet, ByteBuf buffer, int lightStart, int bytes,
     boolean modified, int surfaceMaxY) {
-    ByteBuffer terrain = fingerprint(buffer, 0, lightStart);
-    ByteBuffer light = fingerprint(buffer, lightStart, bytes - lightStart);
-    var signature = new ChunkData.Signature(terrain.getLong(), terrain.getLong(), terrain.getLong(), terrain.getLong(),
-      light.getLong(), light.getLong(), light.getLong(), light.getLong(), bytes - lightStart);
+    int lightBytes = bytes - lightStart;
+    var signature = signature(buffer, lightStart, lightBytes);
     long key = PacketAccess.chunkKey(packet);
     return new ChunkData(packet, bytes, null, signature,
       LightPacketAccess.packet(ChunkPos.getX(key), ChunkPos.getZ(key), PacketAccess.lightData(packet)),
       modified, surfaceMaxY);
   }
 
-  private static ByteBuffer fingerprint(ByteBuf buffer, int offset, int size) {
-    MessageDigest digest = DIGEST.get();
-    digest.reset();
-    for (ByteBuffer part : buffer.nioBuffers(offset, size)) {
-      digest.update(part);
+  private static ChunkData.Signature signature(ByteBuf buffer, int lightStart, int lightBytes) {
+    // Compute 128-bit MurmurHash3 directly over the ByteBuf without allocations or SHA-256 overhead.
+    long t1 = 0L;
+    long t2 = 0L;
+    int tBlocks = lightStart >>> 4;
+    for (int i = 0; i < tBlocks; i++) {
+      int idx = i << 4;
+      long k1 = buffer.getLongLE(idx);
+      long k2 = buffer.getLongLE(idx + 8);
+      k1 *= HASH_C1;
+      k1 = Long.rotateLeft(k1, 31);
+      k1 *= HASH_C2;
+      t1 ^= k1;
+      t1 = Long.rotateLeft(t1, 27);
+      t1 += t2;
+      t1 = t1 * 5 + 0x52dce729L;
+
+      k2 *= HASH_C2;
+      k2 = Long.rotateLeft(k2, 33);
+      k2 *= HASH_C1;
+      t2 ^= k2;
+      t2 = Long.rotateLeft(t2, 31);
+      t2 += t1;
+      t2 = t2 * 5 + 0x38495ab5L;
     }
-    return ByteBuffer.wrap(digest.digest());
+    int tTail = tBlocks << 4;
+    long tk1 = 0L;
+    long tk2 = 0L;
+    switch (lightStart & 15) {
+      case 15: tk2 ^= ((long) buffer.getByte(tTail + 14) & 0xffL) << 48;
+      case 14: tk2 ^= ((long) buffer.getByte(tTail + 13) & 0xffL) << 40;
+      case 13: tk2 ^= ((long) buffer.getByte(tTail + 12) & 0xffL) << 32;
+      case 12: tk2 ^= ((long) buffer.getByte(tTail + 11) & 0xffL) << 24;
+      case 11: tk2 ^= ((long) buffer.getByte(tTail + 10) & 0xffL) << 16;
+      case 10: tk2 ^= ((long) buffer.getByte(tTail + 9) & 0xffL) << 8;
+      case 9:  tk2 ^= ((long) buffer.getByte(tTail + 8) & 0xffL);
+               tk2 *= HASH_C2;
+               tk2 = Long.rotateLeft(tk2, 33);
+               tk2 *= HASH_C1;
+               t2 ^= tk2;
+      case 8:  tk1 ^= ((long) buffer.getByte(tTail + 7) & 0xffL) << 56;
+      case 7:  tk1 ^= ((long) buffer.getByte(tTail + 6) & 0xffL) << 48;
+      case 6:  tk1 ^= ((long) buffer.getByte(tTail + 5) & 0xffL) << 40;
+      case 5:  tk1 ^= ((long) buffer.getByte(tTail + 4) & 0xffL) << 32;
+      case 4:  tk1 ^= ((long) buffer.getByte(tTail + 3) & 0xffL) << 24;
+      case 3:  tk1 ^= ((long) buffer.getByte(tTail + 2) & 0xffL) << 16;
+      case 2:  tk1 ^= ((long) buffer.getByte(tTail + 1) & 0xffL) << 8;
+      case 1:  tk1 ^= ((long) buffer.getByte(tTail) & 0xffL);
+               tk1 *= HASH_C1;
+               tk1 = Long.rotateLeft(tk1, 31);
+               tk1 *= HASH_C2;
+               t1 ^= tk1;
+    }
+    t1 ^= lightStart;
+    t2 ^= lightStart;
+    t1 += t2;
+    t2 += t1;
+    t1 = fmix64(t1);
+    t2 = fmix64(t2);
+    t1 += t2;
+    t2 += t1;
+
+    long l1 = 0L;
+    long l2 = 0L;
+    int lBlocks = lightBytes >>> 4;
+    for (int i = 0; i < lBlocks; i++) {
+      int idx = lightStart + (i << 4);
+      long k1 = buffer.getLongLE(idx);
+      long k2 = buffer.getLongLE(idx + 8);
+      k1 *= HASH_C1;
+      k1 = Long.rotateLeft(k1, 31);
+      k1 *= HASH_C2;
+      l1 ^= k1;
+      l1 = Long.rotateLeft(l1, 27);
+      l1 += l2;
+      l1 = l1 * 5 + 0x52dce729L;
+
+      k2 *= HASH_C2;
+      k2 = Long.rotateLeft(k2, 33);
+      k2 *= HASH_C1;
+      l2 ^= k2;
+      l2 = Long.rotateLeft(l2, 31);
+      l2 += l1;
+      l2 = l2 * 5 + 0x38495ab5L;
+    }
+    int lTail = lightStart + (lBlocks << 4);
+    long lk1 = 0L;
+    long lk2 = 0L;
+    switch (lightBytes & 15) {
+      case 15: lk2 ^= ((long) buffer.getByte(lTail + 14) & 0xffL) << 48;
+      case 14: lk2 ^= ((long) buffer.getByte(lTail + 13) & 0xffL) << 40;
+      case 13: lk2 ^= ((long) buffer.getByte(lTail + 12) & 0xffL) << 32;
+      case 12: lk2 ^= ((long) buffer.getByte(lTail + 11) & 0xffL) << 24;
+      case 11: lk2 ^= ((long) buffer.getByte(lTail + 10) & 0xffL) << 16;
+      case 10: lk2 ^= ((long) buffer.getByte(lTail + 9) & 0xffL) << 8;
+      case 9:  lk2 ^= ((long) buffer.getByte(lTail + 8) & 0xffL);
+               lk2 *= HASH_C2;
+               lk2 = Long.rotateLeft(lk2, 33);
+               lk2 *= HASH_C1;
+               l2 ^= lk2;
+      case 8:  lk1 ^= ((long) buffer.getByte(lTail + 7) & 0xffL) << 56;
+      case 7:  lk1 ^= ((long) buffer.getByte(lTail + 6) & 0xffL) << 48;
+      case 6:  lk1 ^= ((long) buffer.getByte(lTail + 5) & 0xffL) << 40;
+      case 5:  lk1 ^= ((long) buffer.getByte(lTail + 4) & 0xffL) << 32;
+      case 4:  lk1 ^= ((long) buffer.getByte(lTail + 3) & 0xffL) << 24;
+      case 3:  lk1 ^= ((long) buffer.getByte(lTail + 2) & 0xffL) << 16;
+      case 2:  lk1 ^= ((long) buffer.getByte(lTail + 1) & 0xffL) << 8;
+      case 1:  lk1 ^= ((long) buffer.getByte(lTail) & 0xffL);
+               lk1 *= HASH_C1;
+               lk1 = Long.rotateLeft(lk1, 31);
+               lk1 *= HASH_C2;
+               l1 ^= lk1;
+    }
+    l1 ^= lightBytes;
+    l2 ^= lightBytes;
+    l1 += l2;
+    l2 += l1;
+    l1 = fmix64(l1);
+    l2 = fmix64(l2);
+    l1 += l2;
+    l2 += l1;
+
+    return new ChunkData.Signature(t1, t2, l1, l2, lightBytes);
+  }
+
+  private static long fmix64(long k) {
+    k ^= k >>> 33;
+    k *= 0xff51afd7ed558ccdL;
+    k ^= k >>> 33;
+    k *= 0xc4ceb9fe1a85ec53L;
+    k ^= k >>> 33;
+    return k;
   }
 
   private static DataLayer light(DataLayer data, int state) {
