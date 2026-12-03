@@ -530,19 +530,12 @@ public final class ChunkSource implements AutoCloseable {
   public void invalidate(World world, int x, int z) {
     UUID worldId = world.getUID();
     Key rawKey = new Key(worldId, x, z, false);
-    this.cache.invalidate(rawKey);
     Key shelledKey = this.surfaceShell ? new Key(worldId, x, z, true) : null;
-    if (shelledKey != null) {
-      this.cache.invalidate(shelledKey);
-    }
-    Job rawJob = this.pending.get(rawKey);
-    Job shelledJob = shelledKey != null ? this.pending.get(shelledKey) : null;
-    if (rawJob == null && shelledJob == null) {
-      return;
-    }
     synchronized (this) {
+      this.cache.invalidate(rawKey);
       invalidatePending(this.pending.get(rawKey));
       if (shelledKey != null) {
+        this.cache.invalidate(shelledKey);
         invalidatePending(this.pending.get(shelledKey));
       }
     }

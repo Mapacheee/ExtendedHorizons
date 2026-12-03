@@ -229,11 +229,22 @@ final class ChunkCodec {
       }
       var light = PacketAccess.lightData(packet);
       int estimatedLight = PacketAccess.lightSectionCount(light) * 2050 + 64;
-      int bytes = sectionBytes + estimatedLight + 512;
-      if (bytes > MAX_PACKET_BYTES) {
-        throw new IllegalStateException("Chunk packet exceeds " + MAX_PACKET_BYTES + " bytes");
+      int estimatedBytes = sectionBytes + estimatedLight + 512;
+      if (estimatedBytes <= MAX_PACKET_BYTES / 2 && chunk.blockEntities.size() <= 512) {
+        return new ChunkData(packet, estimatedBytes);
       }
-      return new ChunkData(packet, bytes);
+      ByteBuf measureBuffer = PooledByteBufAllocator.DEFAULT.directBuffer(Math.min(MAX_PACKET_BYTES, estimatedBytes + 4096), MAX_PACKET_BYTES * 2);
+      try {
+        var output = new RegistryFriendlyByteBuf(measureBuffer, level.registryAccess());
+        ClientboundLevelChunkWithLightPacket.STREAM_CODEC.encode(output, packet);
+        int exactBytes = output.writerIndex();
+        if (exactBytes > MAX_PACKET_BYTES) {
+          throw new IllegalStateException("Chunk packet exceeds " + MAX_PACKET_BYTES + " bytes");
+        }
+        return new ChunkData(packet, exactBytes);
+      } finally {
+        measureBuffer.release();
+      }
     }
     ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(4096, MAX_PACKET_BYTES * 2);
     try {
