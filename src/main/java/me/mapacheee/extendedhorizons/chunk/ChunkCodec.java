@@ -292,7 +292,7 @@ final class ChunkCodec {
       return new DiskResult(DiskIssue.INCOMPLETE);
     }
     boolean vanillaLight = !tag.contains(SaveUtil.STARLIGHT_VERSION_TAG) && tag.getBooleanOr("isLightOn", false);
-    if (!hasValidDiskLight(tag, data.lightCorrect())) {
+    if (!hasValidDiskLight(tag, data.lightCorrect(), data.chunkStatus() == ChunkStatus.FULL)) {
       return new DiskResult(DiskIssue.LIGHT);
     }
     int count = level.getSectionsCount();
@@ -350,16 +350,18 @@ final class ChunkCodec {
     return new DiskResult(chunk, chunk == null ? DiskIssue.SIZE : null);
   }
 
-  static boolean hasValidDiskLight(CompoundTag tag, boolean lightCorrect) {
+  static boolean hasValidDiskLight(CompoundTag tag, boolean lightCorrect, boolean fullChunk) {
     if (tag.contains(SaveUtil.STARLIGHT_VERSION_TAG)) {
-      return hasCompatibleStarlight(tag);
+      return hasCompatibleStarlight(tag, SaveUtil.getLightVersion(), fullChunk);
     }
     return lightCorrect || tag.getBooleanOr("isLightOn", false);
   }
 
-  static boolean hasCompatibleStarlight(CompoundTag tag) {
+  static boolean hasCompatibleStarlight(CompoundTag tag, int runtimeVersion, boolean fullChunk) {
     int version = tag.getIntOr(SaveUtil.STARLIGHT_VERSION_TAG, -1);
-    return version == SaveUtil.getLightVersion() && tag.get("isLightOn") instanceof ByteTag;
+    // Version 11 can still decode version 10's saved section light for full client snapshots.
+    boolean migratedFullChunk = version == 10 && runtimeVersion == 11 && fullChunk;
+    return (version == runtimeVersion || migratedFullChunk) && tag.get("isLightOn") instanceof ByteTag;
   }
 
   private record EmptyTemplate(ClientboundLevelChunkPacketData chunkData, ClientboundLightUpdatePacketData lightData,
