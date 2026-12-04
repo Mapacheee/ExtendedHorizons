@@ -92,6 +92,7 @@ final class ChunkStream extends ChannelDuplexHandler {
   private volatile FarPlayerChannel farPlayers;
   private ResourceKey<?> expectedDimension;
   private ViewSnapshot view;
+  private boolean masking;
   private ClientboundSetChunkCacheCenterPacket cacheCenter;
   private long centerMismatchSince;
   private long waitingNativeSince;
@@ -155,20 +156,24 @@ final class ChunkStream extends ChannelDuplexHandler {
     if (!this.deferredNative.isEmpty()) {
       this.promoteForPacket(ctx, message);
     }
-    if (message instanceof ClientboundLevelChunkWithLightPacket packet) {
-      var center = this.centerForNativeChunk(packet);
+    if (message instanceof ClientboundLevelChunkWithLightPacket chunk) {
+      long key = PacketAccess.chunkKey(chunk);
+      var center = this.centerForNativeChunk(key);
       if (center != null) {
         ctx.write(center);
       }
+      boolean transition = this.extended.contains(key);
+      Object outgoing = this.observeChunk(chunk, key);
+      if (outgoing == null) {
+        promise.trySuccess();
+      } else {
+        this.compression.writeChunk(ctx, chunk, key, promise, transition);
+      }
+      return;
     }
-    boolean transition = message instanceof ClientboundLevelChunkWithLightPacket chunk
-      && this.extended.contains(PacketAccess.chunkKey(chunk));
     Object outgoing = message instanceof ClientboundBundlePacket bundle ? this.bundle(bundle) : this.observe(message);
     if (outgoing == null) {
       promise.trySuccess();
-    } else if (outgoing instanceof ClientboundLevelChunkWithLightPacket chunk) {
-      this.invalidate(outgoing);
-      this.compression.writeChunk(ctx, chunk, promise, transition);
     } else {
       this.invalidate(outgoing);
       ctx.write(outgoing, promise);
@@ -205,36 +210,51 @@ final class ChunkStream extends ChannelDuplexHandler {
   }
 
   private void invalidate(Object packet) {
-    this.compression.invalidate(packet);
-    this.invalidateSnapshot(packet);
+    boolean trackSnapshots = this.snapshots != null && !this.snapshots.isEmpty();
+    if (packet instanceof ClientboundBlockUpdatePacket update) {
+      long key = PacketAccess.chunkKey(update.getPos().getX() >> 4, update.getPos().getZ() >> 4);
+      this.compression.forget(key);
+      if (trackSnapshots) {
+        this.snapshots.remove(key);
+      }
+    } else if (packet instanceof ClientboundBlockEntityDataPacket update) {
+      long key = PacketAccess.chunkKey(update.getPos().getX() >> 4, update.getPos().getZ() >> 4);
+      this.compression.forget(key);
+      if (trackSnapshots) {
+        this.snapshots.remove(key);
+      }
+    } else if (packet instanceof ClientboundLightUpdatePacket update) {
+      long key = PacketAccess.chunkKey(update);
+      this.compression.forget(key);
+      if (trackSnapshots) {
+        var previous = this.snapshots.get(key);
+        if (previous != null) {
+          this.snapshots.put(key, previous.withoutLight());
+        }
+      }
+    } else if (packet instanceof ClientboundSectionBlocksUpdatePacket update) {
+      update.runUpdates((pos, state) -> {
+        long key = PacketAccess.chunkKey(pos.getX() >> 4, pos.getZ() >> 4);
+        this.compression.forget(key);
+        if (trackSnapshots) {
+          this.snapshots.remove(key);
+        }
+      });
+    } else if (packet instanceof ClientboundChunksBiomesPacket || packet instanceof ClientboundExplodePacket
+      || packet instanceof ClientboundBlockEventPacket) {
+      this.compression.clear();
+      if (trackSnapshots) {
+        this.snapshots.clear();
+      }
+    } else if (packet instanceof ClientboundBundlePacket bundle) {
+      for (var sub : bundle.subPackets()) {
+        this.invalidate(sub);
+      }
+    }
   }
 
   private void invalidateSnapshot(BlockPos pos) {
     this.snapshots.remove(PacketAccess.chunkKey(pos.getX() >> 4, pos.getZ() >> 4));
-  }
-
-  private void invalidateSnapshot(Object packet) {
-    if (this.snapshots == null || this.snapshots.isEmpty()) {
-      return;
-    }
-    if (packet instanceof ClientboundBlockUpdatePacket update) {
-      this.invalidateSnapshot(update.getPos());
-    } else if (packet instanceof ClientboundBlockEntityDataPacket update) {
-      this.invalidateSnapshot(update.getPos());
-    } else if (packet instanceof ClientboundLightUpdatePacket update) {
-      long key = PacketAccess.chunkKey(update);
-      var previous = this.snapshots.get(key);
-      if (previous != null) {
-        this.snapshots.put(key, previous.withoutLight());
-      }
-    } else if (packet instanceof ClientboundSectionBlocksUpdatePacket update) {
-      update.runUpdates((pos, state) -> this.invalidateSnapshot(pos));
-    } else if (packet instanceof ClientboundChunksBiomesPacket || packet instanceof ClientboundExplodePacket
-      || packet instanceof ClientboundBlockEventPacket) {
-      this.snapshots.clear();
-    } else if (packet instanceof ClientboundBundlePacket bundle) {
-      bundle.subPackets().forEach(this::invalidateSnapshot);
-    }
   }
 
   private Object bundle(ClientboundBundlePacket bundle) {
@@ -247,10 +267,15 @@ final class ChunkStream extends ChannelDuplexHandler {
         var packets = new ArrayList<Packet<? super ClientGamePacketListener>>();
         for (var packet : bundle.subPackets()) {
           if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
-            var center = this.centerForNativeChunk(chunk);
+            long key = PacketAccess.chunkKey(chunk);
+            var center = this.centerForNativeChunk(key);
             if (center != null) {
               packets.add(center);
             }
+            if (this.observeChunk(chunk, key) != null) {
+              packets.add(chunk);
+            }
+            continue;
           }
           Object result = this.observe(packet);
           if (result == packet) {
@@ -265,6 +290,59 @@ final class ChunkStream extends ChannelDuplexHandler {
       }
     }
     return bundle;
+  }
+
+  private Object observeChunk(ClientboundLevelChunkWithLightPacket chunk, long key) {
+    if (this.outsideClientCache(key)) {
+      // An obsolete native batch may still be draining. The client discards this packet.
+      this.nativeChunks.remove(key);
+      this.deferredNative.remove(key);
+      this.deferredMeta.remove(key);
+      this.extended.remove(key);
+      this.extendedInfo.remove(key);
+      this.needsFullChunk.remove(key);
+      if (this.updates != null) {
+        this.updates.remove(key);
+        this.snapshots.remove(key);
+      }
+      return chunk;
+    }
+    boolean wasExtended = this.extended.contains(key) && !this.needsFullChunk.contains(key);
+    SentExtended sent = wasExtended ? this.extendedInfo.get(key) : null;
+    this.nativeChunks.add(key);
+    this.extended.remove(key);
+    this.needsFullChunk.remove(key);
+    if (this.updates != null) {
+      this.updates.remove(key);
+      this.snapshots.remove(key);
+    }
+    if (this.deferNativePromotion && sent != null) {
+      // Track A: unmodified extended chunk (surface-shell off, or untouched ocean/End chunk) with live revision.
+      if (!sent.modified() && sent.revision() != null && sent.revision().isCurrent() && !this.masking) {
+        this.extendedInfo.remove(key);
+        this.deferredNative.remove(key);
+        this.deferredMeta.remove(key);
+        if (this.inNativeBatch) {
+          this.suppressedInBatch++;
+        }
+        this.metrics.suppressed.increment();
+        return null;
+      }
+      // Track B: ChunkShell-modified chunk outside 3x3 interaction zone or while flying high above terrain.
+      if (sent.modified() && this.canDeferNative(key, sent, this.view)) {
+        this.deferredNative.put(key, chunk);
+        this.deferredMeta.put(key, sent);
+        if (this.inNativeBatch) {
+          this.suppressedInBatch++;
+        }
+        this.metrics.suppressed.increment();
+        return null;
+      }
+    }
+    this.extendedInfo.remove(key);
+    this.deferredNative.remove(key);
+    this.deferredMeta.remove(key);
+    return chunk;
   }
 
   private Object observe(Object packet) {
@@ -283,62 +361,15 @@ final class ChunkStream extends ChannelDuplexHandler {
       return packet;
     }
     if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
-      long key = PacketAccess.chunkKey(chunk);
-      if (this.outsideClientCache(key)) {
-        // An obsolete native batch may still be draining. The client discards this packet.
-        this.nativeChunks.remove(key);
-        this.deferredNative.remove(key);
-        this.deferredMeta.remove(key);
-        this.extended.remove(key);
-        this.extendedInfo.remove(key);
-        this.needsFullChunk.remove(key);
-        if (this.updates != null) {
-          this.updates.remove(key);
-          this.snapshots.remove(key);
-        }
-        return packet;
-      }
-      boolean wasExtended = this.extended.contains(key) && !this.needsFullChunk.contains(key);
-      SentExtended sent = wasExtended ? this.extendedInfo.get(key) : null;
-      this.nativeChunks.add(key);
-      this.extended.remove(key);
-      this.needsFullChunk.remove(key);
-      if (this.updates != null) {
-        this.updates.remove(key);
-        this.snapshots.remove(key);
-      }
-      if (this.deferNativePromotion && sent != null) {
-        // Track A: unmodified extended chunk (surface-shell off, or untouched ocean/End chunk) with live revision.
-        if (!sent.modified() && sent.revision() != null && sent.revision().isCurrent() && !this.isMasking()) {
-          this.extendedInfo.remove(key);
-          this.deferredNative.remove(key);
-          this.deferredMeta.remove(key);
-          if (this.inNativeBatch) {
-            this.suppressedInBatch++;
-          }
-          this.metrics.suppressed.increment();
-          return null;
-        }
-        // Track B: ChunkShell-modified chunk outside 3x3 interaction zone or while flying high above terrain.
-        if (sent.modified() && this.canDeferNative(key, sent, this.view)) {
-          this.deferredNative.put(key, chunk);
-          this.deferredMeta.put(key, sent);
-          if (this.inNativeBatch) {
-            this.suppressedInBatch++;
-          }
-          this.metrics.suppressed.increment();
-          return null;
-        }
-      }
-      this.extendedInfo.remove(key);
-      this.deferredNative.remove(key);
-      this.deferredMeta.remove(key);
+      return this.observeChunk(chunk, PacketAccess.chunkKey(chunk));
     } else if (packet instanceof ClientboundForgetLevelChunkPacket(ChunkPos pos)) {
-      long key = PacketAccess.chunkKey(PacketAccess.x(pos), PacketAccess.z(pos));
+      int posX = PacketAccess.x(pos);
+      int posZ = PacketAccess.z(pos);
+      long key = PacketAccess.chunkKey(posX, posZ);
       boolean known = this.nativeChunks.remove(key);
       SentExtended deferred = this.deferredMeta.remove(key);
       this.deferredNative.remove(key);
-      if (known && this.view != null && this.source.masking(this.view.world())) {
+      if (known && this.view != null && this.masking) {
         if (this.desired(key)) {
           this.extended.add(key);
           this.extendedInfo.remove(key);
@@ -349,8 +380,8 @@ final class ChunkStream extends ChannelDuplexHandler {
           return null;
         }
       } else if (this.retained(key) && (known || this.extended.contains(key))) {
-        if (Math.abs(PacketAccess.x(pos) - this.view.x()) <= this.view.nativeDistance()
-          && Math.abs(PacketAccess.z(pos) - this.view.z()) <= this.view.nativeDistance()) {
+        if (Math.abs(posX - this.view.x()) <= this.view.nativeDistance()
+          && Math.abs(posZ - this.view.z()) <= this.view.nativeDistance()) {
           this.compression.forget(key);
         }
         this.extended.add(key);
@@ -392,6 +423,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.reset(false, false);
       this.cacheCenter = null;
       this.view = null;
+      this.masking = false;
       this.expectedDimension = respawn.commonPlayerSpawnInfo().dimension();
       this.advertised = -1;
       this.sleepUntil = 0;
@@ -402,7 +434,7 @@ final class ChunkStream extends ChannelDuplexHandler {
   }
 
   private boolean suppressMaskedUpdate(Object packet) {
-    if (this.extended.isEmpty() || this.view == null || !this.source.masking(this.view.world())) {
+    if (!this.masking || this.extended.isEmpty()) {
       return false;
     }
     if (packet instanceof ClientboundBlockUpdatePacket update) {
@@ -429,6 +461,10 @@ final class ChunkStream extends ChannelDuplexHandler {
 
   private boolean maskedChunk(BlockPos pos) {
     return this.extended.contains(PacketAccess.chunkKey(pos.getX() >> 4, pos.getZ() >> 4));
+  }
+
+  private void updateMasking(World world) {
+    this.masking = world != null && this.source != null && this.source.masking(world);
   }
 
   void tick(ViewSnapshot next, List<FarPlayerState.Snapshot> candidates) {
@@ -467,6 +503,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       }
     }
     this.view = next;
+    this.updateMasking(next.world());
     this.consolidateFlushes(next.enabled());
     if (!next.enabled()) {
       if (!this.deferredNative.isEmpty()) {
@@ -597,8 +634,7 @@ final class ChunkStream extends ChannelDuplexHandler {
     return Math.max(2, Math.min(this.advertised, this.view.distance())) + 3;
   }
 
-  private ClientboundSetChunkCacheCenterPacket centerForNativeChunk(ClientboundLevelChunkWithLightPacket packet) {
-    long key = PacketAccess.chunkKey(packet);
+  private ClientboundSetChunkCacheCenterPacket centerForNativeChunk(long key) {
     if (this.outsideClientCache(key) && this.desired(key)) {
       // Keep the correction and the native chunk in wire order, including inside bundles.
       this.cacheCenter = new ClientboundSetChunkCacheCenterPacket(this.view.x(), this.view.z());
@@ -898,11 +934,11 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.metrics.paced.increment();
       return false;
     }
-    if (this.playerBudget.take(bytes, now)) {
+    if (this.playerBudget.takeLocal(bytes, now)) {
       if (this.globalBudget.take(bytes, now, this.share)) {
         return true;
       }
-      this.playerBudget.refund(bytes);
+      this.playerBudget.refundLocal(bytes);
     }
     this.metrics.throttled.increment();
     return false;
@@ -960,7 +996,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.pacer.sent(bytes, now);
       return;
     }
-    int wireBytes = this.compression.writeTerrain(this.context, data, promise, lightOnly, update || resend, bytes);
+    int wireBytes = this.compression.writeTerrain(this.context, key, data, promise, lightOnly, update || resend, bytes);
     this.pacer.sent(wireBytes, now);
     if (!lightOnly) {
       data.packet().getExtraPackets().forEach(extra -> {
@@ -1108,7 +1144,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.teleportDeadline = System.nanoTime() + TELEPORT_TIMEOUT_NANOS;
       var old = this.view;
       this.centerMismatchSince = 0;
-    this.waitingNativeSince = 0;
+      this.waitingNativeSince = 0;
       if (old != null && old.enabled() && old.world() == world) {
         // Trim each hop, even when several teleports happen between player ticks.
         this.view = new ViewSnapshot(world, x, z, old.nativeDistance(), old.distance(), 0, true, old.y(), old.spectator());
@@ -1178,10 +1214,6 @@ final class ChunkStream extends ChannelDuplexHandler {
     this.nextRetry = Long.MAX_VALUE;
   }
 
-  private boolean isMasking() {
-    return this.view != null && this.view.world() != null && this.source.masking(this.view.world());
-  }
-
   private boolean canDeferNative(long key, SentExtended sent, ViewSnapshot snapshot) {
     if (snapshot == null || !snapshot.enabled() || snapshot.spectator()) {
       return false;
@@ -1205,7 +1237,7 @@ final class ChunkStream extends ChannelDuplexHandler {
         it.remove();
         this.deferredMeta.remove(key);
         this.extendedInfo.remove(key);
-        this.writePromoted(this.context, chunk);
+        this.writePromoted(this.context, chunk, key);
       }
     }
   }
@@ -1224,7 +1256,7 @@ final class ChunkStream extends ChannelDuplexHandler {
       it.remove();
       this.deferredMeta.remove(key);
       this.extendedInfo.remove(key);
-      this.writePromoted(ctx, chunk);
+      this.writePromoted(ctx, chunk, key);
     }
   }
 
@@ -1233,7 +1265,7 @@ final class ChunkStream extends ChannelDuplexHandler {
     if (chunk != null) {
       this.deferredMeta.remove(key);
       this.extendedInfo.remove(key);
-      this.writePromoted(ctx, chunk);
+      this.writePromoted(ctx, chunk, key);
     }
   }
 
@@ -1261,13 +1293,12 @@ final class ChunkStream extends ChannelDuplexHandler {
     }
   }
 
-  private void writePromoted(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket chunk) {
-    var center = this.centerForNativeChunk(chunk);
+  private void writePromoted(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket chunk, long key) {
+    var center = this.centerForNativeChunk(key);
     if (center != null) {
       ctx.write(center);
     }
-    this.invalidate(chunk);
-    this.compression.writeChunk(ctx, chunk, ctx.newPromise(), true);
+    this.compression.writeChunk(ctx, chunk, key, ctx.newPromise(), true);
     this.needsFlush = true;
   }
 

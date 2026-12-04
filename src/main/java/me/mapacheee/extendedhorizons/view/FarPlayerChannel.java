@@ -1,7 +1,6 @@
 package me.mapacheee.extendedhorizons.view;
 
 import com.mojang.datafixers.util.Pair;
-import io.netty.buffer.Unpooled;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
@@ -11,7 +10,6 @@ import io.papermc.paper.connection.PaperCommonConnection;
 import io.papermc.paper.connection.PlayerConfigurationConnection;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import me.mapacheee.extendedhorizons.config.Config;
-import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
@@ -20,7 +18,6 @@ import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
-import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket;
@@ -31,6 +28,8 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -59,8 +58,12 @@ final class FarPlayerChannel extends ChannelDuplexHandler {
     if (!(connection instanceof PaperCommonConnection<?> paper)) {
       return null;
     }
-    var listener = (ServerCommonPacketListenerImpl) ConnectionField.LISTENER.get(paper);
-    return listener.connection.channel;
+    try {
+      var listener = (ServerCommonPacketListenerImpl) ConnectionField.LISTENER.invokeExact(paper);
+      return listener.connection.channel;
+    } catch (Throwable failure) {
+      throw new IllegalStateException("Cannot read Paper configuration connection", failure);
+    }
   }
 
   @Override
@@ -184,34 +187,52 @@ final class FarPlayerChannel extends ChannelDuplexHandler {
     if (this.context == null || !this.context.channel().isActive()) {
       return false;
     }
-    var visible = new HashMap<UUID, FarPlayerState.Snapshot>();
-    for (var target : candidates) {
-      if (target.current() && chunks.hasPlayerTerrain(target.world(), target.chunk())
-        && this.profiles.contains(target.uuid()) && !this.hidden.contains(target.uuid())
-        && !this.nativePlayers.contains(target.nativeId())) {
-        visible.put(target.uuid(), target);
-        if (visible.size() == settings.maxPerViewer()) {
-          break;
+    if (candidates.isEmpty() && this.replicas.isEmpty()) {
+      return false;
+    }
+    Map<UUID, FarPlayerState.Snapshot> visible = null;
+    if (!candidates.isEmpty()) {
+      int maxPerViewer = settings.maxPerViewer();
+      for (var target : candidates) {
+        if (target.current() && chunks.hasPlayerTerrain(target.world(), target.chunk())
+          && this.profiles.contains(target.uuid()) && !this.hidden.contains(target.uuid())
+          && !this.nativePlayers.contains(target.nativeId())) {
+          if (visible == null) {
+            visible = new HashMap<>(Math.min(candidates.size(), maxPerViewer) * 2);
+          }
+          visible.put(target.uuid(), target);
+          if (visible.size() == maxPerViewer) {
+            break;
+          }
         }
       }
     }
-    var packets = new ArrayList<Packet<? super ClientGamePacketListener>>();
+    if (visible == null && this.replicas.isEmpty()) {
+      return false;
+    }
+    List<Packet<? super ClientGamePacketListener>> packets = null;
     var iterator = this.replicas.values().iterator();
     while (iterator.hasNext()) {
       var previous = iterator.next();
-      var next = visible.get(previous.uuid());
+      var next = visible == null ? null : visible.get(previous.uuid());
       if (next == null || next.id() != previous.id() || next.generation() != previous.generation()) {
         iterator.remove();
         this.replicaIds.remove(previous.id());
+        if (packets == null) {
+          packets = new ArrayList<>();
+        }
         packets.add(new ClientboundRemoveEntitiesPacket(previous.id()));
       }
     }
-    if (this.context.channel().isWritable()) {
+    if (visible != null && this.context.channel().isWritable()) {
       long now = System.nanoTime();
       for (var target : visible.values()) {
         var previous = this.replicas.put(target.uuid(), target);
         if (previous == null) {
           this.replicaIds.add(target.id());
+          if (packets == null) {
+            packets = new ArrayList<>();
+          }
           packets.add(new ClientboundAddEntityPacket(target.id(), target.uuid(), target.x(), target.y(), target.z(),
             target.pitch(), target.yaw(), FarPlayerPackets.PLAYER, 0, Vec3.ZERO, target.headYaw()));
           packets.add(new ClientboundSetEntityDataPacket(target.id(), target.appearance()));
@@ -219,11 +240,14 @@ final class FarPlayerChannel extends ChannelDuplexHandler {
             packets.add(new ClientboundSetEquipmentPacket(target.id(), target.equipment(), true));
           }
         } else if (previous != target) {
+          if (packets == null) {
+            packets = new ArrayList<>();
+          }
           this.update(previous, target, now, packets);
         }
       }
     }
-    if (!packets.isEmpty()) {
+    if (packets != null && !packets.isEmpty()) {
       this.context.write(new ClientboundBundlePacket(packets));
       return true;
     }
@@ -237,15 +261,9 @@ final class FarPlayerChannel extends ChannelDuplexHandler {
       || previous.onGround() != target.onGround()) {
       packets.add(FarPlayerPackets.position(target));
     }
-    if (Mth.packDegrees(previous.headYaw()) != Mth.packDegrees(target.headYaw())) {
-      var buffer = new FriendlyByteBuf(Unpooled.buffer(6));
-      try {
-        buffer.writeVarInt(target.id());
-        buffer.writeByte(Mth.packDegrees(target.headYaw()));
-        packets.add(ClientboundRotateHeadPacket.STREAM_CODEC.decode(buffer));
-      } finally {
-        buffer.release();
-      }
+    byte packedHeadYaw = Mth.packDegrees(target.headYaw());
+    if (Mth.packDegrees(previous.headYaw()) != packedHeadYaw) {
+      packets.add(FarPlayerPackets.rotateHead(target.id(), packedHeadYaw));
     }
     if (previous.flags() != target.flags() || previous.hand() != target.hand() || previous.pose() != target.pose()
       || previous.skinParts() != target.skinParts()) {
@@ -314,13 +332,17 @@ final class FarPlayerChannel extends ChannelDuplexHandler {
 
   private static final class ConnectionField {
 
-    private static final Field LISTENER = listener();
+    private static final MethodHandle LISTENER = listener();
 
-    private static Field listener() {
+    private static MethodHandle listener() {
       for (Field field : PaperCommonConnection.class.getDeclaredFields()) {
         if (field.getType() == ServerCommonPacketListenerImpl.class) {
           field.setAccessible(true);
-          return field;
+          try {
+            return MethodHandles.lookup().unreflectGetter(field);
+          } catch (IllegalAccessException exception) {
+            throw new IllegalStateException("Cannot unreflect the Paper configuration connection", exception);
+          }
         }
       }
       throw new IllegalStateException("Cannot resolve the Paper configuration connection");

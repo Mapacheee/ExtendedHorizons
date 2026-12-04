@@ -26,23 +26,19 @@ public record ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, 
     }
   }
 
-  public record Signature(long terrainA, long terrainB, long terrainC, long terrainD,
-    long lightA, long lightB, long lightC, long lightD, int lightBytes) {
+  public record Signature(long terrainA, long terrainB, long lightA, long lightB, int lightBytes) {
 
     public boolean sameTerrain(Signature other) {
-      return this.terrainA == other.terrainA && this.terrainB == other.terrainB
-        && this.terrainC == other.terrainC && this.terrainD == other.terrainD;
+      return this.terrainA == other.terrainA && this.terrainB == other.terrainB;
     }
 
     public boolean sameLight(Signature other) {
       return this.lightBytes >= 0 && this.lightBytes == other.lightBytes
-        && this.lightA == other.lightA && this.lightB == other.lightB
-        && this.lightC == other.lightC && this.lightD == other.lightD;
+        && this.lightA == other.lightA && this.lightB == other.lightB;
     }
 
     public Signature withoutLight() {
-      return this.lightBytes < 0 ? this : new Signature(this.terrainA, this.terrainB, this.terrainC, this.terrainD,
-        0, 0, 0, 0, -1);
+      return this.lightBytes < 0 ? this : new Signature(this.terrainA, this.terrainB, 0, 0, -1);
     }
   }
 }

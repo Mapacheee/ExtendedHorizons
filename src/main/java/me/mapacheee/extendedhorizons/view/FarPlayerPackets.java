@@ -7,6 +7,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundAnimatePacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
 import net.minecraft.world.InteractionHand;
@@ -21,68 +22,55 @@ import org.bukkit.UnsafeValues;
 import org.bukkit.World;
 import org.bukkit.craftbukkit.entity.CraftEntityType;
 
+import java.lang.invoke.CallSite;
+import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.function.Function;
+import java.util.function.ToIntFunction;
 
 final class FarPlayerPackets {
 
   static final EntityType<?> PLAYER = CraftEntityType.bukkitToMinecraft(org.bukkit.entity.EntityType.PLAYER);
 
   private static final String GAME = "net.minecraft.network.protocol.game.";
-  private static final boolean SEPARATE_ATTACK = exists(GAME + "ServerboundAttackPacket");
-  private static final boolean SWING_PACKET = exists(GAME + "ClientboundSwingAnimationPacket");
-  private static final MethodHandle LEGACY_POSITION = legacyPosition();
-  private static final MethodHandle LEGACY_ENTITY_ID = legacyEntityId();
+  private static final ThreadLocal<FriendlyByteBuf> SMALL_BUFFER = ThreadLocal.withInitial(
+    () -> new FriendlyByteBuf(Unpooled.buffer(16)));
+  private static final AttackDetector ATTACK_DETECTOR = resolveAttackDetector();
+  private static final Function<ItemStack, SwingAnimation> ANIMATION_RESOLVER = resolveAnimation();
+  private static final SwingPacketFactory SWING_FACTORY = resolveSwingFactory();
+  private static final PositionPacketFactory POSITION_FACTORY = resolvePositionFactory();
+  private static final EntityIdAllocator ENTITY_ID_ALLOCATOR = resolveEntityIdAllocator();
 
   private FarPlayerPackets() {}
 
   static int nextEntityId(World world) {
-    UnsafeValues unsafe = Bukkit.getUnsafe();
-    if (LEGACY_ENTITY_ID == null) {
-      return unsafe.nextEntityId(world);
-    }
-    try {
-      return (int) LEGACY_ENTITY_ID.invokeExact(unsafe);
-    } catch (Throwable failure) {
-      throw new IllegalStateException("Cannot reserve remote player entity ID", failure);
-    }
+    return ENTITY_ID_ALLOCATOR.next(Bukkit.getUnsafe(), world);
   }
 
   static boolean attacksReplica(Object message, IntSet replicas) {
-    return SEPARATE_ATTACK && message instanceof ServerboundAttackPacket attack && replicas.contains(attack.entityId());
+    return ATTACK_DETECTOR.matches(message, replicas);
   }
 
   static SwingAnimation animation(ItemStack item) {
-    return SWING_PACKET ? item.getAttackAnimation() : null;
+    return ANIMATION_RESOLVER.apply(item);
+  }
+
+  static ClientboundRotateHeadPacket rotateHead(int id, byte packedHeadYaw) {
+    FriendlyByteBuf buffer = SMALL_BUFFER.get();
+    buffer.clear();
+    buffer.writeVarInt(id);
+    buffer.writeByte(packedHeadYaw);
+    return ClientboundRotateHeadPacket.STREAM_CODEC.decode(buffer);
   }
 
   static Packet<? super ClientGamePacketListener> swing(int id, FarPlayerState.Swing swing) {
-    if (SWING_PACKET) {
-      return new ClientboundSwingAnimationPacket(id, swing.hand(), swing.animation());
-    }
-    var buffer = new FriendlyByteBuf(Unpooled.buffer(6));
-    try {
-      buffer.writeVarInt(id);
-      buffer.writeByte(swing.hand() == InteractionHand.MAIN_HAND ? 0 : 3);
-      return ClientboundAnimatePacket.STREAM_CODEC.decode(buffer);
-    } finally {
-      buffer.release();
-    }
+    return SWING_FACTORY.create(id, swing);
   }
 
   static ClientboundEntityPositionSyncPacket position(FarPlayerState.Snapshot target) {
-    var position = new Vec3(target.x(), target.y(), target.z());
-    if (LEGACY_POSITION == null) {
-      return new ClientboundEntityPositionSyncPacket(target.id(), PositionPath.of(position),
-        target.yaw(), target.pitch(), target.onGround());
-    }
-    var movement = new PositionMoveRotation(position, Vec3.ZERO, target.yaw(), target.pitch());
-    try {
-      return (ClientboundEntityPositionSyncPacket) LEGACY_POSITION.invokeExact(target.id(), movement, target.onGround());
-    } catch (Throwable failure) {
-      throw new IllegalStateException("Cannot create remote player position", failure);
-    }
+    return POSITION_FACTORY.create(target);
   }
 
   private static boolean exists(String name) {
@@ -94,24 +82,105 @@ final class FarPlayerPackets {
     }
   }
 
-  private static MethodHandle legacyPosition() {
+  private static AttackDetector resolveAttackDetector() {
+    if (exists(GAME + "ServerboundAttackPacket")) {
+      return (message, replicas) -> message instanceof ServerboundAttackPacket attack && replicas.contains(attack.entityId());
+    }
+    return (message, replicas) -> false;
+  }
+
+  private static Function<ItemStack, SwingAnimation> resolveAnimation() {
+    if (exists(GAME + "ClientboundSwingAnimationPacket")) {
+      return ItemStack::getAttackAnimation;
+    }
+    return item -> null;
+  }
+
+  private static SwingPacketFactory resolveSwingFactory() {
+    if (exists(GAME + "ClientboundSwingAnimationPacket")) {
+      return (id, swing) -> new ClientboundSwingAnimationPacket(id, swing.hand(), swing.animation());
+    }
+    return (id, swing) -> {
+      FriendlyByteBuf buffer = SMALL_BUFFER.get();
+      buffer.clear();
+      buffer.writeVarInt(id);
+      buffer.writeByte(swing.hand() == InteractionHand.MAIN_HAND ? 0 : 3);
+      return ClientboundAnimatePacket.STREAM_CODEC.decode(buffer);
+    };
+  }
+
+  private static PositionPacketFactory resolvePositionFactory() {
+    var lookup = MethodHandles.lookup();
     try {
-      return MethodHandles.publicLookup().findConstructor(ClientboundEntityPositionSyncPacket.class,
-        MethodType.methodType(void.class, int.class, PositionMoveRotation.class, boolean.class));
-    } catch (NoSuchMethodException ignored) {
-      return null;
-    } catch (IllegalAccessException failure) {
-      throw new IllegalStateException("Cannot access remote player position constructor", failure);
+      MethodType ctorType = MethodType.methodType(void.class, int.class, PositionMoveRotation.class, boolean.class);
+      MethodHandle target = lookup.findConstructor(ClientboundEntityPositionSyncPacket.class, ctorType);
+      MethodType invoked = ctorType.changeReturnType(ClientboundEntityPositionSyncPacket.class);
+      CallSite site = LambdaMetafactory.metafactory(
+        lookup,
+        "create",
+        MethodType.methodType(LegacyPositionFactory.class),
+        invoked,
+        target,
+        invoked
+      );
+      LegacyPositionFactory legacy = (LegacyPositionFactory) site.getTarget().invokeExact();
+      return targetSnapshot -> legacy.create(targetSnapshot.id(),
+        new PositionMoveRotation(new Vec3(targetSnapshot.x(), targetSnapshot.y(), targetSnapshot.z()),
+          Vec3.ZERO, targetSnapshot.yaw(), targetSnapshot.pitch()),
+        targetSnapshot.onGround());
+    } catch (Throwable ignored) {
+      return targetSnapshot -> new ClientboundEntityPositionSyncPacket(
+        targetSnapshot.id(),
+        PositionPath.of(new Vec3(targetSnapshot.x(), targetSnapshot.y(), targetSnapshot.z())),
+        targetSnapshot.yaw(),
+        targetSnapshot.pitch(),
+        targetSnapshot.onGround()
+      );
     }
   }
 
-  private static MethodHandle legacyEntityId() {
+  @SuppressWarnings("unchecked")
+  private static EntityIdAllocator resolveEntityIdAllocator() {
+    var lookup = MethodHandles.lookup();
     try {
-      return MethodHandles.publicLookup().findVirtual(UnsafeValues.class, "nextEntityId", MethodType.methodType(int.class));
-    } catch (NoSuchMethodException ignored) {
-      return null;
-    } catch (IllegalAccessException failure) {
-      throw new IllegalStateException("Cannot access remote player entity ID allocator", failure);
+      MethodHandle target = lookup.findVirtual(UnsafeValues.class, "nextEntityId", MethodType.methodType(int.class));
+      CallSite site = LambdaMetafactory.metafactory(
+        lookup,
+        "applyAsInt",
+        MethodType.methodType(ToIntFunction.class),
+        MethodType.methodType(int.class, Object.class),
+        target,
+        MethodType.methodType(int.class, UnsafeValues.class)
+      );
+      ToIntFunction<UnsafeValues> legacy = (ToIntFunction<UnsafeValues>) site.getTarget().invokeExact();
+      return (unsafe, world) -> legacy.applyAsInt(unsafe);
+    } catch (Throwable ignored) {
+      return UnsafeValues::nextEntityId;
     }
+  }
+
+  @FunctionalInterface
+  private interface AttackDetector {
+    boolean matches(Object message, IntSet replicas);
+  }
+
+  @FunctionalInterface
+  private interface SwingPacketFactory {
+    Packet<? super ClientGamePacketListener> create(int id, FarPlayerState.Swing swing);
+  }
+
+  @FunctionalInterface
+  private interface PositionPacketFactory {
+    ClientboundEntityPositionSyncPacket create(FarPlayerState.Snapshot target);
+  }
+
+  @FunctionalInterface
+  private interface LegacyPositionFactory {
+    ClientboundEntityPositionSyncPacket create(int id, PositionMoveRotation movement, boolean onGround);
+  }
+
+  @FunctionalInterface
+  private interface EntityIdAllocator {
+    int next(UnsafeValues unsafe, World world);
   }
 }
