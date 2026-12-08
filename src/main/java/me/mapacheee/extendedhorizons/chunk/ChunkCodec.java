@@ -1,5 +1,7 @@
 package me.mapacheee.extendedhorizons.chunk;
 
+import me.mapacheee.extendedhorizons.compat.BiomeAccess;
+import me.mapacheee.extendedhorizons.compat.BlockEntityAccess;
 import me.mapacheee.extendedhorizons.compat.LightPacketAccess;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
@@ -154,7 +156,7 @@ final class ChunkCodec {
       if ((mask != null && mask.test(state, blockPos.getY())) || !entity.isValidBlockState(state)) {
         continue;
       }
-      CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
+      CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
       entities.add(new EntityRecord(blockPos.immutable(), entity.getType(), update.isEmpty() ? null : update.copy()));
     }
     if (!(chunk instanceof LevelChunk)) {
@@ -174,13 +176,13 @@ final class ChunkCodec {
         if (!state.hasBlockEntity() || (mask != null && mask.test(state, blockPos.getY()))) {
           continue;
         }
-        BlockEntity entity = BlockEntity.loadStatic(blockPos, state, tag, level.registryAccess());
+        BlockEntity entity = BlockEntityAccess.load(blockPos, state, tag, level.registryAccess());
         if (entity != null && entity.isValidBlockState(state)) {
           if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
             strippedContainers = true;
             continue;
           }
-          CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
+          CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
           entities.add(new EntityRecord(blockPos.immutable(), entity.getType(), update.isEmpty() ? null : update));
         }
       }
@@ -287,12 +289,13 @@ final class ChunkCodec {
     if (tag.getIntOr("xPos", Integer.MIN_VALUE) != x || tag.getIntOr("zPos", Integer.MIN_VALUE) != z) {
       return new DiskResult(DiskIssue.POSITION);
     }
+    boolean biomeRetrogen = isBiomeOnlyRetrogen(tag);
     SerializableChunkData data = SerializableChunkData.parse(level, level.palettedContainerFactory(), tag);
-    if (data == null || !data.chunkStatus().isOrAfter(ChunkStatus.LIGHT)) {
+    if (data == null || (!biomeRetrogen && !data.chunkStatus().isOrAfter(ChunkStatus.LIGHT))) {
       return new DiskResult(DiskIssue.INCOMPLETE);
     }
     boolean vanillaLight = !tag.contains(SaveUtil.STARLIGHT_VERSION_TAG) && tag.getBooleanOr("isLightOn", false);
-    if (!hasValidDiskLight(tag, data.lightCorrect(), data.chunkStatus() == ChunkStatus.FULL)) {
+    if (!hasValidDiskLight(tag, data.lightCorrect(), biomeRetrogen || data.chunkStatus() == ChunkStatus.FULL)) {
       return new DiskResult(DiskIssue.LIGHT);
     }
     int count = level.getSectionsCount();
@@ -303,7 +306,9 @@ final class ChunkCodec {
     for (var section : data.sectionData()) {
       int index = section.y() - minSection;
       if (index >= 0 && index < count) {
-        sections[index] = section.chunkSection();
+        sections[index] = biomeRetrogen
+          ? BiomeAccess.withSavedNoiseBiomes(level.palettedContainerFactory(), data, section.chunkSection(), section.y())
+          : section.chunkSection();
       }
       int lightIndex = index + 1;
       if (lightIndex >= 0 && lightIndex < blockLight.length) {
@@ -323,7 +328,7 @@ final class ChunkCodec {
         }
       }
     }
-    if (allAir) {
+    if (allAir && !biomeRetrogen) {
       ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, updates);
       if (emptyChunk != null) {
         return new DiskResult(emptyChunk, null);
@@ -344,10 +349,25 @@ final class ChunkCodec {
     }
     boolean[] stripped = new boolean[1];
     List<EntityRecord> entities = diskBlockEntities(level, data, sections, shellResult, stripContainers, stripped);
-    boolean modified = shellResult.modified() || mask != null || stripped[0];
+    boolean modified = biomeRetrogen || shellResult.modified() || mask != null || stripped[0];
     ChunkData chunk = encode(level, x, z, sections, data.heightmaps(), entities,
       output -> writeLight(output, skyLight, blockLight), updates, modified, shellResult.surfaceMaxY());
     return new DiskResult(chunk, chunk == null ? DiskIssue.SIZE : null);
+  }
+
+  static boolean isBiomeOnlyRetrogen(CompoundTag tag) {
+    // 26.4 moves saved biomes to noise_biomes and queues a biome pass even on finished chunks.
+    // Use those palettes for the client snapshot while leaving the server's retrogen untouched.
+    if (!tag.getStringOr("status", "").equals("minecraft:noise_biomes")) {
+      return false;
+    }
+    var retrogen = tag.getCompound("retrogen").orElse(null);
+    if (retrogen == null || retrogen.getBooleanOr("has_below_zero_retrogen", false)
+      || !retrogen.getStringOr("target_status", "").equals("minecraft:full")) {
+      return false;
+    }
+    var statuses = retrogen.getListOrEmpty("statuses_to_rerun");
+    return statuses.size() == 1 && statuses.getString(0).orElse("").equals("minecraft:biomes");
   }
 
   static boolean hasValidDiskLight(CompoundTag tag, boolean lightCorrect, boolean fullChunk) {
@@ -691,13 +711,13 @@ final class ChunkCodec {
       if (!state.hasBlockEntity()) {
         continue;
       }
-      BlockEntity entity = BlockEntity.loadStatic(pos, state, tag, level.registryAccess());
+      BlockEntity entity = BlockEntityAccess.load(pos, state, tag, level.registryAccess());
       if (entity != null && entity.isValidBlockState(state)) {
         if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
           stripped[0] = true;
           continue;
         }
-        CompoundTag update = entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
+        CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
         entities.add(new EntityRecord(pos.immutable(), entity.getType(), update.isEmpty() ? null : update));
       }
     }

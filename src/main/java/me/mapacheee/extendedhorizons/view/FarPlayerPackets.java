@@ -111,6 +111,22 @@ final class FarPlayerPackets {
 
   private static PositionPacketFactory resolvePositionFactory() {
     var lookup = MethodHandles.lookup();
+    if (exists("net.minecraft.world.entity.PositionPath")) {
+      try {
+        MethodType ctor = MethodType.methodType(void.class, int.class, PositionPath.class,
+          float.class, float.class, float.class, boolean.class);
+        var factory = (HeadYawPositionFactory) LambdaMetafactory.metafactory(lookup, "create",
+          MethodType.methodType(HeadYawPositionFactory.class), ctor.changeReturnType(ClientboundEntityPositionSyncPacket.class),
+          lookup.findConstructor(ClientboundEntityPositionSyncPacket.class, ctor),
+          ctor.changeReturnType(ClientboundEntityPositionSyncPacket.class)).getTarget().invokeExact();
+        return snapshot -> factory.create(snapshot.id(), PositionPath.of(new Vec3(snapshot.x(), snapshot.y(), snapshot.z())),
+          snapshot.yaw(), snapshot.pitch(), snapshot.headYaw(), snapshot.onGround());
+      } catch (NoSuchMethodException ignored) {
+        // Earlier versions with PositionPath send head rotation separately.
+      } catch (Throwable failure) {
+        throw new IllegalStateException("Cannot resolve entity position packet", failure);
+      }
+    }
     try {
       MethodType ctorType = MethodType.methodType(void.class, int.class, PositionMoveRotation.class, boolean.class);
       MethodHandle target = lookup.findConstructor(ClientboundEntityPositionSyncPacket.class, ctorType);
@@ -177,6 +193,12 @@ final class FarPlayerPackets {
   @FunctionalInterface
   private interface LegacyPositionFactory {
     ClientboundEntityPositionSyncPacket create(int id, PositionMoveRotation movement, boolean onGround);
+  }
+
+  @FunctionalInterface
+  private interface HeadYawPositionFactory {
+    ClientboundEntityPositionSyncPacket create(int id, PositionPath position, float yaw, float pitch,
+      float headYaw, boolean onGround);
   }
 
   @FunctionalInterface

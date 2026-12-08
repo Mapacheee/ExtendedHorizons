@@ -20,7 +20,9 @@ ExtendedHorizons streams pregenerated or already loaded terrain beyond the serve
 
 ## Quick start
 
-**Requires Java 25, Paper or Folia, and MapacheeeLib.** The Paper builds tested for v4 include 1.21.11, 26.1.2, 26.2, and 26.3. [MapacheeeLib releases](https://github.com/Mapacheee/MapacheeeLib/releases)
+**Requires Java 25, Paper or Folia, and MapacheeeLib.** The Paper builds tested for v4 include 1.21.11, 26.1.2, 26.2, 26.3, and 26.4. [MapacheeeLib releases](https://github.com/Mapacheee/MapacheeeLib/releases)
+
+Paper 26.4 requires a MapacheeeLib build with the Minecraft 26.4 command compatibility update.
 
 1. Place the ExtendedHorizons JAR and the matching MapacheeeLib JAR in `plugins/`. [ExtendedHorizons releases](https://github.com/Mapacheee/ExtendedHorizons/releases)
 2. Start the server to generate `plugins/ExtendedHorizons/config.yml`.

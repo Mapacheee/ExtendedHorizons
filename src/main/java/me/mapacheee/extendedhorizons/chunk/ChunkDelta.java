@@ -3,6 +3,7 @@ package me.mapacheee.extendedhorizons.chunk;
 import io.netty.buffer.ByteBufUtil;
 import it.unimi.dsi.fastutil.shorts.ShortOpenHashSet;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
+import me.mapacheee.extendedhorizons.compat.BiomeAccess;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.nbt.CompoundTag;
@@ -39,6 +40,7 @@ public record ChunkDelta(List<Packet<?>> packets, int bytes) {
       var packets = new ArrayList<Packet<?>>();
       var oldSection = new LevelChunkSection(level.palettedContainerFactory());
       var newSection = new LevelChunkSection(level.palettedContainerFactory());
+      int biomeEdge = BiomeAccess.sectionEdge(level.palettedContainerFactory());
       int changed = 0;
       int bytes = 0;
       for (int index = 0; index < level.getSectionsCount(); index++) {
@@ -51,7 +53,7 @@ public record ChunkDelta(List<Packet<?>> packets, int bytes) {
         if (sectionBytes == after.readerIndex() - newStart && ByteBufUtil.equals(before, oldStart, after, newStart, sectionBytes)) {
           continue;
         }
-        if (!sameBiomes(oldSection, newSection)) {
+        if (!sameBiomes(oldSection, newSection, biomeEdge)) {
           return null;
         }
         var positions = new ShortOpenHashSet();
@@ -99,13 +101,19 @@ public record ChunkDelta(List<Packet<?>> packets, int bytes) {
     }
   }
 
-  private static boolean sameBiomes(LevelChunkSection before, LevelChunkSection after) {
-    for (int i = 0; i < 64; i++) {
-      int x = i & 3;
-      int y = i >> 4;
-      int z = (i >> 2) & 3;
-      if (!before.getNoiseBiome(x, y, z).equals(after.getNoiseBiome(x, y, z))) {
-        return false;
+  private static boolean sameBiomes(LevelChunkSection before, LevelChunkSection after, int edge) {
+    var oldBiomes = before.getBiomes();
+    var newBiomes = after.getBiomes();
+    if (oldBiomes.bitsPerEntry() == 0 && newBiomes.bitsPerEntry() == 0) {
+      return oldBiomes.get(0, 0, 0).equals(newBiomes.get(0, 0, 0));
+    }
+    for (int y = 0; y < edge; y++) {
+      for (int z = 0; z < edge; z++) {
+        for (int x = 0; x < edge; x++) {
+          if (!oldBiomes.get(x, y, z).equals(newBiomes.get(x, y, z))) {
+            return false;
+          }
+        }
       }
     }
     return true;

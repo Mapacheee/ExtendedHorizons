@@ -2,12 +2,36 @@ package me.mapacheee.extendedhorizons.chunk;
 
 import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.StringTag;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChunkCodecTest {
+
+  @Test
+  void acceptsOnlyBiomeRetrogenOfPreviouslyFullTerrain() {
+    CompoundTag tag = new CompoundTag();
+    CompoundTag retrogen = new CompoundTag();
+    ListTag statuses = new ListTag();
+    statuses.add(StringTag.valueOf("minecraft:biomes"));
+    retrogen.put("statuses_to_rerun", statuses);
+    retrogen.putString("target_status", "minecraft:full");
+    tag.put("retrogen", retrogen);
+    tag.putString("status", "minecraft:noise_biomes");
+
+    assertTrue(ChunkCodec.isBiomeOnlyRetrogen(tag));
+    retrogen.putBoolean("has_below_zero_retrogen", true);
+    assertFalse(ChunkCodec.isBiomeOnlyRetrogen(tag));
+    retrogen.putBoolean("has_below_zero_retrogen", false);
+    retrogen.putString("target_status", "minecraft:light");
+    assertFalse(ChunkCodec.isBiomeOnlyRetrogen(tag));
+    retrogen.putString("target_status", "minecraft:full");
+    statuses.add(StringTag.valueOf("minecraft:light"));
+    assertFalse(ChunkCodec.isBiomeOnlyRetrogen(tag));
+  }
 
   @Test
   void acceptsVersionTenOnVersionElevenOnlyForFullChunksWithSavedLight() {
