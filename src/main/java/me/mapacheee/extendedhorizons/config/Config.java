@@ -50,20 +50,18 @@ public record Config(
     farPlayers = farPlayers == null ? new FarPlayers(null, null, null, null, null) : farPlayers;
     chunkUpdates = chunkUpdates == null ? new ChunkUpdates(null, null) : chunkUpdates;
     antiXray = antiXray == null ? new AntiXray(null, null) : antiXray;
-    culling = culling == null ? new Culling(null, null, null, null) : culling;
+    culling = culling == null ? new Culling(null, null, null) : culling;
   }
 
   @ConfigSerializable
   public record Culling(
     @Setting("surface-shell") @OptionalNode SurfaceShell surfaceShell,
-    @Setting("underground-throttle") @OptionalNode UndergroundThrottle undergroundThrottle,
     @Setting("defer-native-promotion") @OptionalNode Boolean deferNativePromotion,
     @Setting("bedrock-skip-shell") @OptionalNode Boolean bedrockSkipShell
   ) {
 
     public Culling {
       surfaceShell = surfaceShell == null ? new SurfaceShell(null, null) : surfaceShell;
-      undergroundThrottle = undergroundThrottle == null ? new UndergroundThrottle(null, null) : undergroundThrottle;
       deferNativePromotion = deferNativePromotion == null || deferNativePromotion;
       bedrockSkipShell = bedrockSkipShell == null || bedrockSkipShell;
     }
@@ -78,19 +76,6 @@ public record Config(
     public SurfaceShell {
       enabled = enabled == null || enabled;
       stripNonRenderedContainers = stripNonRenderedContainers == null || stripNonRenderedContainers;
-    }
-  }
-
-  @ConfigSerializable
-  public record UndergroundThrottle(Boolean enabled, @Setting("delay-seconds") Integer delaySeconds) {
-
-    public UndergroundThrottle {
-      enabled = enabled == null || enabled;
-      delaySeconds = bounded("culling.underground-throttle.delay-seconds", delaySeconds, 5, 1, 60);
-    }
-
-    public long delayNanos() {
-      return this.delaySeconds * 1_000_000_000L;
     }
   }
 
