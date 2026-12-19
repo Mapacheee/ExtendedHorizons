@@ -93,6 +93,7 @@ final class ChunkStream extends ChannelDuplexHandler {
   private ResourceKey<?> expectedDimension;
   private ViewSnapshot view;
   private boolean masking;
+  private boolean useShell;
   private ClientboundSetChunkCacheCenterPacket cacheCenter;
   private long centerMismatchSince;
   private long waitingNativeSince;
@@ -167,7 +168,10 @@ final class ChunkStream extends ChannelDuplexHandler {
       if (outgoing == null) {
         promise.trySuccess();
       } else {
-        this.compression.writeChunk(ctx, chunk, key, promise, transition);
+        boolean written = this.compression.writeChunk(ctx, chunk, key, promise, transition);
+        if (!written && this.inNativeBatch) {
+          this.suppressedInBatch++;
+        }
       }
       return;
     }
@@ -316,9 +320,11 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.updates.remove(key);
       this.snapshots.remove(key);
     }
-    if (this.deferNativePromotion && sent != null) {
-      // Track A: unmodified extended chunk (surface-shell off, or untouched ocean/End chunk) with live revision.
-      if (!sent.modified() && sent.revision() != null && sent.revision().isCurrent() && !this.masking) {
+    if (this.deferNativePromotion && sent != null && chunk.getExtraPackets().isEmpty()
+      && (sent.revision() == null || sent.revision().isCurrent())) {
+      // Only trust the revision shortcut for the regular Overworld shell path.
+      // Custom terrain can change between LIGHT and FULL without a block edit.
+      if (!sent.modified() && sent.revision() != null && !this.masking) {
         this.extendedInfo.remove(key);
         this.deferredNative.remove(key);
         this.deferredMeta.remove(key);
@@ -463,8 +469,8 @@ final class ChunkStream extends ChannelDuplexHandler {
     return this.extended.contains(PacketAccess.chunkKey(pos.getX() >> 4, pos.getZ() >> 4));
   }
 
-  private void updateMasking(World world) {
-    this.masking = world != null && this.source != null && this.source.masking(world);
+  boolean allowsShell() {
+    return !this.skipShell;
   }
 
   void tick(ViewSnapshot next, List<FarPlayerState.Snapshot> candidates) {
@@ -502,8 +508,11 @@ final class ChunkStream extends ChannelDuplexHandler {
           next.y(), next.spectator());
       }
     }
+    if (previous == null) {
+      this.useShell = this.allowsShell() && this.source != null && this.source.useShell(next.world());
+    }
     this.view = next;
-    this.updateMasking(next.world());
+    this.masking = next.world() != null && this.source != null && this.source.masking(next.world());
     this.consolidateFlushes(next.enabled());
     if (!next.enabled()) {
       if (!this.deferredNative.isEmpty()) {
@@ -556,9 +565,13 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.fill();
       if (this.nativeCenterReady(next, now)) {
         sent += this.sendReady(limit - sent, now);
-        if (sent < limit && this.pending.size() < this.settings.inFlightPerPlayer()) {
+        // Refill freed read slots even after sending the full tick budget. The
+        // next disk read or region capture can run while this batch is in flight.
+        if (sent > 0 && this.pending.size() < this.settings.inFlightPerPlayer() && this.context.channel().isWritable()) {
           this.fill();
-          this.sendReady(limit - sent, now);
+          if (sent < limit) {
+            this.sendReady(limit - sent, now);
+          }
         }
       }
       if (this.pacer.shouldProbe(now)) {
@@ -660,7 +673,6 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.setCenter(next.x(), next.z());
     }
     this.centerMismatchSince = 0;
-    this.waitingNativeSince = 0;
     return true;
   }
 
@@ -709,7 +721,7 @@ final class ChunkStream extends ChannelDuplexHandler {
         this.plan.advance();
         continue;
       }
-      CompletableFuture<ChunkData> future = this.source.tryRead(this.view.world(), x, z, !this.skipShell);
+      CompletableFuture<ChunkData> future = this.source.tryRead(this.view.world(), x, z, this.useShell);
       if (future == null) {
         break;
       }
@@ -752,7 +764,9 @@ final class ChunkStream extends ChannelDuplexHandler {
     }
   }
 
-  private boolean nativeCenterReady(ViewSnapshot next, long now) {
+  // Alignment can succeed every tick while a native chunk is still missing.
+  // Keep the same deadline until terrain arrives, a teleport starts or we reset.
+  boolean nativeCenterReady(ViewSnapshot next, long now) {
     if (this.bedrock) {
       boolean allReady = true;
       for (int dx = -1; dx <= 1 && allReady; dx++) {
@@ -949,7 +963,11 @@ final class ChunkStream extends ChannelDuplexHandler {
     this.needsFlush = true;
     ChannelPromise promise = this.context.newPromise();
     boolean resend = this.needsFullChunk.remove(key);
-    this.extendedInfo.put(key, new SentExtended(data.modified(), data.surfaceMaxY(), data.revision()));
+    // Raw snapshots use the compression layer's exact duplicate check on native
+    // handoff. They need neither a second per-chunk index nor deferred packets.
+    if (this.useShell && this.deferNativePromotion) {
+      this.extendedInfo.put(key, new SentExtended(data.modified(), data.surfaceMaxY(), data.revision()));
+    }
     if (this.snapshots != null) {
       if (data.signature() == null) {
         this.snapshots.remove(key);
@@ -1155,6 +1173,7 @@ final class ChunkStream extends ChannelDuplexHandler {
           for (var it = this.extended.iterator(); it.hasNext();) {
             long key = it.nextLong();
             if (this.outsideClientCache(key) || !this.compression.confirmed(key)) {
+              this.compression.forget(key);
               this.needsFullChunk.add(key);
             }
           }
@@ -1163,6 +1182,9 @@ final class ChunkStream extends ChannelDuplexHandler {
           this.setCenter(x, z);
         }
         this.flush();
+        // trim() dropped chunks outside the new window. Keep confirmed writes
+        // for the overlap so native handoffs can still compare their contents.
+        return;
       }
     }
     this.compression.clear();

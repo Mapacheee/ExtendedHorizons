@@ -22,7 +22,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Lossless 3D exterior shell extraction for distant chunks.
+ * 3D exterior shell extraction for ground-based Overworld chunks.
  *
  * <p>Uses a 256-bit (4 x long) per-layer bitboard flood-fill seeded from the chunk top and
  * sky-lit perimeter voxels to identify exterior space (including air, water, glass, leaves,
@@ -81,7 +81,10 @@ final class ChunkShell {
   }
 
   static boolean supported(ServerLevel level) {
-    return !level.dimensionType().hasCeiling() && level.dimension() != Level.NETHER;
+    // A dimension can reuse the Overworld type (including its skylight) while
+    // generating islands. Sky-lit edges cannot identify the underside of those islands.
+    return level.dimension() == Level.OVERWORLD && level.dimensionType().hasSkyLight()
+      && !level.dimensionType().hasCeiling() && level.getWorld().getGenerator() == null;
   }
 
   /**
@@ -111,7 +114,7 @@ final class ChunkShell {
   }
 
   static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight, DataLayer[] blockLight) {
-    if (!supported(level) || sections.length == 0) {
+    if (!supported(level) || sections.length == 0 || sections[0].hasOnlyAir()) {
       return Result.NONE;
     }
     int highestSection = -1;

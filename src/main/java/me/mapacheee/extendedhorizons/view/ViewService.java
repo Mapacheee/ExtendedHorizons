@@ -295,13 +295,42 @@ public final class ViewService implements ExtendedHorizonsApi {
   }
 
   private void refreshChunk(ChunkSource current, World world, int x, int z) {
-    var result = current.refresh(world, x, z);
+    // Invalidate both representations even if no one is watching. Never send
+    // a shell to a client whose initial snapshot used the original terrain.
+    current.invalidateEdited(world, x, z);
+    boolean shellAvailable = current.useShell(world);
+    boolean raw = false;
+    boolean shell = false;
+    for (PlayerView view : this.views.values()) {
+      if (view.inUpdateRange(world, x, z)) {
+        if (shellAvailable && view.allowsShell()) {
+          shell = true;
+        } else {
+          raw = true;
+        }
+        if (raw && (shell || !shellAvailable)) {
+          break;
+        }
+      }
+    }
+    if (raw) {
+      this.refreshVariant(current, world, x, z, shellAvailable, false);
+    }
+    if (shell) {
+      this.refreshVariant(current, world, x, z, shellAvailable, true);
+    }
+  }
+
+  private void refreshVariant(ChunkSource current, World world, int x, int z, boolean shellAvailable, boolean shelled) {
+    var result = current.refresh(world, x, z, shelled);
     if (result != null) {
       this.metrics.refreshes.increment();
       result.thenAccept(data -> {
         if (data != null && data.current() && current == this.source) {
           for (PlayerView view : this.views.values()) {
-            view.updateChunk(world, x, z, data);
+            if ((shellAvailable && view.allowsShell()) == shelled) {
+              view.updateChunk(world, x, z, data);
+            }
           }
         }
       });

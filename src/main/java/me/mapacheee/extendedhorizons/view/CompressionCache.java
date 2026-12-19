@@ -1,6 +1,7 @@
 package me.mapacheee.extendedhorizons.view;
 
 import io.netty.buffer.ByteBuf;
+import net.minecraft.network.VarInt;
 import com.google.common.collect.MapMaker;
 
 import java.util.LinkedHashMap;
@@ -100,6 +101,63 @@ final class CompressionCache {
     }
     return Map.of("compressionHits", this.hits.sum(), "compressionMisses", this.misses.sum(),
       "compressionBytes", size, "compressionEntries", count, "encodedHits", this.encodedHits.sum());
+  }
+
+  // Paper collects native heightmaps into a HashMap. Decoded snapshots use
+  // enum order. On a same-size mismatch, compare again in snapshot order,
+  // keeping the wire packet and the compression cache byte-for-byte intact.
+  static boolean matchesOrderedHeightmaps(ByteBuf source, Key expected) {
+    if (source.readableBytes() != expected.size()) {
+      return false;
+    }
+    ByteBuf input = source.duplicate();
+    int start = input.readerIndex();
+    int entries;
+    int[] offsets;
+    try {
+      VarInt.read(input); // packet id
+      input.skipBytes(8); // chunk X and Z
+      int count = VarInt.read(input);
+      if (count < 2 || count > 16) {
+        return false;
+      }
+      entries = input.readerIndex();
+      offsets = new int[32];
+      int last = -1;
+      boolean ordered = true;
+      for (int i = 0; i < count; i++) {
+        int pos = input.readerIndex();
+        int type = VarInt.read(input);
+        int longs = VarInt.read(input);
+        if (type < 0 || type >= 16 || offsets[2 * type] != 0 || longs < 0 || longs > input.readableBytes() / 8) {
+          return false;
+        }
+        input.skipBytes(longs * 8);
+        offsets[2 * type] = pos;
+        offsets[2 * type + 1] = input.readerIndex() - pos;
+        ordered &= type > last;
+        last = type;
+      }
+      if (ordered) {
+        return false;
+      }
+    } catch (RuntimeException ignored) {
+      // A protocol translator can replace the packet format. Fail open.
+      return false;
+    }
+    ByteBuf sorted = source.alloc().buffer(expected.size(), expected.size());
+    try {
+      sorted.writeBytes(input, start, entries - start);
+      for (int i = 0; i < offsets.length; i += 2) {
+        if (offsets[i] != 0) {
+          sorted.writeBytes(input, offsets[i], offsets[i + 1]);
+        }
+      }
+      sorted.writeBytes(input);
+      return hashKey(sorted, expected.threshold()).equals(expected);
+    } finally {
+      sorted.release();
+    }
   }
 
   private static Key hashKey(ByteBuf source, int threshold) {

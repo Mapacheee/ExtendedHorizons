@@ -30,6 +30,8 @@ chunk-updates:
   worldedit: false
 
 culling:
+  # Only the standard Overworld uses the shell. Custom dimensions and void
+  # chunks keep their terrain so islands remain visible from below.
   surface-shell:
     enabled: true
     strip-non-rendered-containers: true

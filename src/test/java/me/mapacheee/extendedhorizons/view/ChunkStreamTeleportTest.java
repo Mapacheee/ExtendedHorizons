@@ -22,6 +22,36 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChunkStreamTeleportTest {
   @Test
+  void repeatedTicksDoNotRestartTheNativeCenterGracePeriod() {
+    for (boolean bedrock : new boolean[]{false, true}) {
+      Config settings = new Config(32, null, null, null, null, null, null, null, null, false, false,
+        null, null, null, null, null, null);
+      var nativeChunks = new LongOpenHashSet();
+      if (bedrock) {
+        nativeChunks.add(PacketAccess.chunkKey(0, 0)); // ring incomplete
+      }
+      var stream = new ChunkStream(null, settings, new ViewMetrics(), new SendBudget(settings.globalBytesPerSecond()),
+        new CompressionCache(1024), nativeChunks, bedrock, bedrock, null);
+      var channel = new EmbeddedChannel(stream);
+      try {
+        channel.unsafe().outboundBuffer().setUserDefinedWritability(1, false);
+        var view = new ViewSnapshot(null, 0, 0, 4, 32, 0, true);
+        long start = System.nanoTime();
+        for (int tick = 0; tick <= 10; tick++) {
+          long now = start + tick * 50_000_000L;
+          stream.tick(view, null, now);
+          assertEquals(tick >= (bedrock ? 8 : 6), stream.nativeCenterReady(view, now));
+        }
+        stream.teleport(null, 120, -80);
+        var destination = new ViewSnapshot(null, 120, -80, 4, 32, 0, true);
+        assertFalse(stream.nativeCenterReady(destination, start + 600_000_000L));
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
+  @Test
   void recoversAfterAnInterruptedTeleportAndALateCenterWhileStandingStill() {
     Config settings = new Config(32, null, null, null, null, null, null, null, null, false, false,
       null, null, null, null, null, null);

@@ -51,6 +51,7 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
   private int measuredBytes;
   private boolean chunk;
   private boolean deduplicate;
+  private long suppressedWrites;
   private long position;
   private Object sharedPacket;
   private ChannelHandlerContext encoder;
@@ -63,9 +64,13 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     this.reuseEncodedChunks = reuseEncodedChunks;
   }
 
-  void writeChunk(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket packet, long key, ChannelPromise promise,
+  // Both writes and duplicate checks run synchronously on the channel event loop.
+  // Report suppressions so the native batch count matches what reached the client.
+  boolean writeChunk(ChannelHandlerContext ctx, ClientboundLevelChunkWithLightPacket packet, long key, ChannelPromise promise,
     boolean deduplicate) {
+    long before = this.suppressedWrites;
     this.writeChunk(ctx, packet, key, promise, deduplicate, false);
+    return before == this.suppressedWrites;
   }
 
   int writeTerrain(ChannelHandlerContext ctx, ChunkData data, ChannelPromise promise, boolean lightOnly,
@@ -131,7 +136,7 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     if (canonical && this.packetId >= 0) {
       var lookup = this.cache.lookup(packet, ((CompressionEncoder) compressor.handler()).getThreshold(), this.packetId);
       if (lookup != null) {
-        if (deduplicate && this.duplicate(key, lookup)) {
+        if (deduplicate && this.duplicate(key, lookup, null)) {
           this.suppress(promise);
         } else {
           JvmProfiler.INSTANCE.onPacketSent(ConnectionProtocol.PLAY, packet.type(), ctx.channel().remoteAddress(), lookup.key().size());
@@ -244,7 +249,7 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     if (this.sharedPacket != null) {
       this.cache.remember(this.sharedPacket, this.packetId, lookup.key());
     }
-    if (this.deduplicate && this.duplicate(this.position, lookup)) {
+    if (this.deduplicate && this.duplicate(this.position, lookup, source)) {
       source.release();
       this.suppress(promise);
       return;
@@ -264,12 +269,17 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     }
   }
 
-  private boolean duplicate(long key, CompressionCache.Lookup lookup) {
+  private boolean duplicate(long key, CompressionCache.Lookup lookup, ByteBuf source) {
     Delivery known = this.delivered.get(key);
-    return known != null && known.confirmed && lookup.key().equals(known.key);
+    if (known == null || !known.confirmed) {
+      return false;
+    }
+    return lookup.key().equals(known.key) || (source != null && known.key.threshold() == lookup.key().threshold()
+      && CompressionCache.matchesOrderedHeightmaps(source, known.key));
   }
 
   private void suppress(ChannelPromise promise) {
+    this.suppressedWrites++;
     if (promise == this.measuredWrite) {
       this.measuredBytes = 0;
     }

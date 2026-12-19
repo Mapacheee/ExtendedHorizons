@@ -4,12 +4,46 @@ import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.StringTag;
+import net.minecraft.world.level.chunk.DataLayer;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChunkCodecTest {
+
+  @Test
+  void emptyTemplateKeepsFullEmptyAndOmittedLightLayersDistinct() {
+    byte[] full = new byte[2048];
+    Arrays.fill(full, (byte) 0xff);
+    DataLayer[] sky = {null, new DataLayer(), new DataLayer(full)};
+    DataLayer[] block = {new DataLayer(), null, null};
+    var layout = ChunkCodec.emptyLayout(null, sky, block);
+    assertEquals(4L, layout.fullSky());
+    assertEquals(2L, layout.emptySky());
+    assertEquals(1L, layout.emptyBlock());
+    sky[0] = sky[2];
+    assertNotEquals(layout, ChunkCodec.emptyLayout(null, sky, block));
+    sky[0] = null;
+    block[0] = null;
+    assertNotEquals(layout, ChunkCodec.emptyLayout(null, sky, block));
+  }
+
+  @Test
+  void complexLightAndTallDimensionsUseTheFullEncoder() {
+    DataLayer partial = new DataLayer();
+    partial.set(3, 4, 5, 8);
+    DataLayer[] light = {partial};
+    DataLayer[] missing = {null};
+    assertNull(ChunkCodec.emptyLayout(null, light, missing));
+    assertNull(ChunkCodec.emptyLayout(null, missing, light));
+    assertNull(ChunkCodec.emptyLayout(null, new DataLayer[65], new DataLayer[65]));
+  }
 
   @Test
   void acceptsOnlyBiomeRetrogenOfPreviouslyFullTerrain() {

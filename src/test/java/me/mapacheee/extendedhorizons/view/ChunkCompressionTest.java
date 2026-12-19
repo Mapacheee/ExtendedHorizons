@@ -18,10 +18,44 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChunkCompressionTest {
+
+  @Test
+  void handoffIgnoresOnlyHeightmapOrderingAndPreservesTheOriginalPacket() {
+    var cache = new CompressionCache(4096);
+    ByteBuf snapshot = Unpooled.buffer();
+    ByteBuf nativePacket = Unpooled.buffer();
+    try {
+      snapshot.writeByte(40).writeLong(123).writeByte(2);
+      snapshot.writeByte(1).writeByte(1).writeLong(11);
+      snapshot.writeByte(4).writeByte(1).writeLong(44);
+      snapshot.writeInt(456);
+      var expected = cache.lookup(snapshot, 256).key();
+      nativePacket.writeZero(5).skipBytes(5);
+      nativePacket.writeByte(40).writeLong(123).writeByte(2);
+      nativePacket.writeByte(4).writeByte(1).writeLong(44);
+      nativePacket.writeByte(1).writeByte(1).writeLong(11);
+      nativePacket.writeInt(456);
+      var original = cache.lookup(nativePacket, 256).key();
+      assertTrue(CompressionCache.matchesOrderedHeightmaps(nativePacket, expected));
+      assertEquals(5, nativePacket.readerIndex());
+      assertEquals(original, cache.lookup(nativePacket, 256).key());
+      nativePacket.setInt(nativePacket.writerIndex() - 4, 457);
+      assertFalse(CompressionCache.matchesOrderedHeightmaps(nativePacket, expected));
+      nativePacket.setInt(nativePacket.writerIndex() - 4, 456);
+      nativePacket.setLong(17, 45);
+      assertFalse(CompressionCache.matchesOrderedHeightmaps(nativePacket, expected));
+      nativePacket.setByte(16, 127);
+      assertFalse(CompressionCache.matchesOrderedHeightmaps(nativePacket, expected));
+    } finally {
+      snapshot.release();
+      nativePacket.release();
+    }
+  }
 
   @Test
   void countsEncodedFramesForFreshCachedAndLightOnlyWrites() {

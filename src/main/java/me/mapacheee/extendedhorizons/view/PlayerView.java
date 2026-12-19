@@ -158,9 +158,17 @@ public final class PlayerView {
     this.permissionsDirty.set(true);
   }
 
-  void updateChunk(World world, int x, int z, ChunkData data) {
+  boolean allowsShell() {
+    return this.stream.allowsShell();
+  }
+
+  boolean inUpdateRange(World world, int x, int z) {
     ViewSnapshot snapshot = this.lastPublished;
-    if (!this.closed.get() && snapshot != null && snapshot.world() == world && ChunkStream.retained(snapshot, x, z)) {
+    return !this.closed.get() && snapshot != null && snapshot.world() == world && ChunkStream.retained(snapshot, x, z);
+  }
+
+  void updateChunk(World world, int x, int z, ChunkData data) {
+    if (this.inUpdateRange(world, x, z)) {
       this.channel.eventLoop().execute(() -> this.stream.updateChunk(world, PacketAccess.chunkKey(x, z), data));
     }
   }

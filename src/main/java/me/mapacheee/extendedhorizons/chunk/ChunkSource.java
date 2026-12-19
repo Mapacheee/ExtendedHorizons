@@ -18,6 +18,7 @@ import org.bukkit.World;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.plugin.Plugin;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -41,7 +42,9 @@ public final class ChunkSource implements AutoCloseable {
   private final Plugin plugin;
   private final ThreadPoolExecutor workers;
   private final Semaphore permits;
-  private final Semaphore lightLoads = new Semaphore(2);
+  private static final int MAX_LIGHT_LOADS = 2;
+  private final ArrayDeque<LightRead> waitingForLight = new ArrayDeque<>();
+  private int lightLoads;
   private final EnumMap<ChunkCodec.DiskIssue, LongAdder> diskIssues = new EnumMap<>(ChunkCodec.DiskIssue.class);
   private final LongAdder missingOnDisk = new LongAdder();
   private final LongAdder recoveredLight = new LongAdder();
@@ -124,11 +127,14 @@ public final class ChunkSource implements AutoCloseable {
     return mask.empty() ? null : mask;
   }
 
-  public CompletableFuture<ChunkData> tryRead(World world, int x, int z, boolean allowShell) {
+  public boolean useShell(World world) {
+    return this.surfaceShell && ChunkShell.supported(((CraftWorld) world).getHandle());
+  }
+
+  public CompletableFuture<ChunkData> tryRead(World world, int x, int z, boolean shelled) {
     if (this.closed) {
       return CompletableFuture.completedFuture(null);
     }
-    boolean shelled = allowShell && this.surfaceShell;
     Key key = new Key(world.getUID(), x, z, shelled);
     // Lock-free fast path for cache hits.
     Entry cached = this.cache.getIfPresent(key);
@@ -203,23 +209,15 @@ public final class ChunkSource implements AutoCloseable {
     }
   }
 
-  public CompletableFuture<ChunkData> refresh(World world, int x, int z) {
+  public CompletableFuture<ChunkData> refresh(World world, int x, int z, boolean shelled) {
     if (this.revisions == null || this.closed) {
       return null;
     }
-    Key key = new Key(world.getUID(), x, z, this.surfaceShell);
-    Key altKey = this.surfaceShell ? new Key(world.getUID(), x, z, false) : null;
+    Key key = new Key(world.getUID(), x, z, shelled);
     Job job;
     synchronized (this) {
       if (this.closed) {
         return null;
-      }
-      if (altKey != null) {
-        Job altPrev = this.pending.get(altKey);
-        if (!waitingForEdit(altPrev)) {
-          this.discardEdited(altKey, altPrev);
-          this.pending.remove(altKey);
-        }
       }
       Job previous = this.pending.get(key);
       if (waitingForEdit(previous)) {
@@ -414,11 +412,12 @@ public final class ChunkSource implements AutoCloseable {
                 useShell, useShell && this.stripNonRenderedContainers, this.revisions != null);
               if (result.issue() != null) {
                 this.diskIssues.get(result.issue()).increment();
-                job.diskUnavailable = result.issue() != ChunkCodec.DiskIssue.LIGHT;
               }
-              if (result.issue() == ChunkCodec.DiskIssue.LIGHT) {
-                this.recoverLight(level, job);
+              boolean migrated = result.issue() == ChunkCodec.DiskIssue.RETROGEN_LIGHT;
+              if (migrated || result.issue() == ChunkCodec.DiskIssue.LIGHT) {
+                this.recoverLight(new LightRead(level, job, migrated));
               } else {
+                job.diskUnavailable = result.issue() != null;
                 this.finish(job, result.data(), null);
               }
             } catch (RuntimeException | LinkageError exception) {
@@ -434,22 +433,65 @@ public final class ChunkSource implements AutoCloseable {
     }
   }
 
-  private void recoverLight(ServerLevel level, Job job) {
+  private record LightRead(ServerLevel level, Job job, boolean migrated) {
+  }
+
+  private void recoverLight(LightRead read) {
+    LightRead next;
     synchronized (this) {
-      if (!this.closed && !job.invalidated && !job.finished && this.lightLoads.tryAcquire()) {
-        job.recoveringLight = true;
+      if (this.closed || read.job.finished) {
+        return;
+      }
+      // Waiting reads still own their global permits. Queue the job without
+      // retaining its NBT or rereading the region on every retry.
+      this.waitingForLight.addLast(read);
+      next = this.nextLightLocked();
+    }
+    if (next != null) {
+      this.startLightRead(next);
+    }
+  }
+
+  private LightRead nextLightLocked() {
+    while (this.lightLoads < MAX_LIGHT_LOADS && !this.waitingForLight.isEmpty()) {
+      LightRead next = this.waitingForLight.removeFirst();
+      if (!next.job.finished) {
+        this.lightLoads++;
+        next.job.recoveringLight = true;
+        return next;
       }
     }
-    if (!job.recoveringLight) {
-      this.finish(job, null, null);
-      return;
+    return null;
+  }
+
+  private void startLightRead(LightRead read) {
+    try {
+      if (this.closed || read.job.invalidated) {
+        this.finish(read.job, null, null);
+      } else {
+        this.loadLight(read.level, read.job, read.migrated);
+      }
+    } catch (RuntimeException | LinkageError error) {
+      this.finish(read.job, null, error);
     }
-    // Only a verified FULL chunk reaches this point. Let Paper supply its current
-    // lighting without requesting generation or keeping a plugin chunk ticket.
+  }
+
+  private void loadLight(ServerLevel level, Job job, boolean migrated) {
     World world = level.getWorld();
     int x = job.key.x();
     int z = job.key.z();
-    world.getChunkAtAsync(x, z, false, false).whenComplete((chunk, error) -> {
+    // Bukkit's non-generating FULL load rejects a migrated chunk persisted at
+    // NOISE_BIOMES. Recheck its original status on the region thread before
+    // asking Paper to finish the pending biome pass and lighting, without ticking it.
+    CompletableFuture<?> load = migrated
+      ? loadToStatus(level, x, z, ChunkStatus.EMPTY).thenCompose(existing -> {
+          if (existing == null || this.closed || job.invalidated || existing.getHighestGeneratedStatus() != ChunkStatus.FULL) {
+            return CompletableFuture.completedFuture(null);
+          }
+          return loadToStatus(level, x, z, ChunkStatus.LIGHT);
+        })
+      : world.getChunkAtAsync(x, z, false, false);
+    load.whenComplete((chunk, error) -> {
       if (chunk == null || error != null || this.closed || job.invalidated) {
         this.finish(job, null, error);
         return;
@@ -466,15 +508,23 @@ public final class ChunkSource implements AutoCloseable {
     });
   }
 
+  private static CompletableFuture<ChunkAccess> loadToStatus(ServerLevel level, int x, int z, ChunkStatus status) {
+    var result = new CompletableFuture<ChunkAccess>();
+    level.moonrise$getChunkTaskScheduler().scheduleChunkLoad(x, z, status, true, Priority.LOW, result::complete);
+    return result;
+  }
+
   private void finish(Job job, ChunkData data, Throwable failure) {
     boolean retry;
+    LightRead nextLight = null;
     synchronized (this) {
       if (job.finished) {
         return;
       }
       if (job.recoveringLight) {
         job.recoveringLight = false;
-        this.lightLoads.release();
+        this.lightLoads--;
+        nextLight = this.nextLightLocked();
       }
       if (job.holdingPermit) {
         job.holdingPermit = false;
@@ -493,6 +543,9 @@ public final class ChunkSource implements AutoCloseable {
           this.cache(job, data);
         }
       }
+    }
+    if (nextLight != null) {
+      this.startLightRead(nextLight);
     }
     if (retry) {
       this.scheduleRefresh(job, 1L << job.attempts);
@@ -550,19 +603,35 @@ public final class ChunkSource implements AutoCloseable {
   public void invalidate(World world) {
     this.masks.remove(((CraftWorld) world).getHandle());
     UUID id = world.getUID();
-    this.cache.asMap().keySet().removeIf(key -> key.world().equals(id));
     var cancelled = new ArrayList<Job>();
     synchronized (this) {
+      // A world may be reloaded with the same UUID. Do not let a completion
+      // repopulate its cache between eviction and invalidating the old reads.
+      this.cache.asMap().keySet().removeIf(key -> key.world().equals(id));
+      if (this.revisions != null) {
+        this.revisions.forEach((key, revision) -> {
+          if (key.world().equals(id)) {
+            revision.current = false;
+            this.revisions.remove(key, revision);
+          }
+        });
+      }
       this.pending.forEach((key, job) -> {
         if (key.world().equals(id)) {
           job.invalidated = true;
-          if (job.refreshWorld != null) {
-            cancelled.add(job);
-          }
+          cancelled.add(job);
         }
       });
+      cancelled.forEach(job -> this.pending.remove(job.key, job));
+      this.waitingForLight.removeIf(read -> read.job.key.world().equals(id));
     }
-    cancelled.forEach(job -> this.finish(job, null, null));
+    for (Job job : cancelled) {
+      Cancellable io = job.io;
+      if (io != null) {
+        io.cancel();
+      }
+      this.finish(job, null, null);
+    }
   }
 
   public Map<String, Long> stats() {
@@ -590,6 +659,7 @@ public final class ChunkSource implements AutoCloseable {
     Job[] jobs;
     synchronized (this) {
       this.closed = true;
+      this.waitingForLight.clear();
       this.cache.invalidateAll();
       this.cacheBytes.reset();
       jobs = this.pending.values().toArray(Job[]::new);
