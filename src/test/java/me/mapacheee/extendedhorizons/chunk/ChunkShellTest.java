@@ -1,6 +1,10 @@
 package me.mapacheee.extendedhorizons.chunk;
 
+import net.minecraft.util.SimpleBitStorage;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayDeque;
+import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -242,5 +246,101 @@ class ChunkShellTest {
     for (int w = 0; w < 4; w++) {
       assertEquals(0L, keep[height - 2][w]);
     }
+  }
+
+  @Test
+  void swarFloodFillMatchesReferenceBfsOnRandomizedGrids() {
+    Random rng = new Random(20261225L);
+    for (int trial = 0; trial < 20; trial++) {
+      int height = 16 + rng.nextInt(32);
+      long[][] opaque = new long[height][4];
+      long[][] seeds = new long[height][4];
+      int density = 30 + rng.nextInt(50);
+      for (int y = 0; y < height; y++) {
+        for (int z = 0; z < 16; z++) {
+          for (int x = 0; x < 16; x++) {
+            if (rng.nextInt(100) < density) {
+              setBit(opaque, x, y, z);
+            }
+          }
+        }
+      }
+      for (int y = 0; y < height; y++) {
+        for (int i = 0; i < 16; i++) {
+          if (rng.nextInt(6) == 0) {
+            setBit(seeds, i, y, 0);
+          }
+          if (rng.nextInt(6) == 0) {
+            setBit(seeds, i, y, 15);
+          }
+          if (rng.nextInt(6) == 0) {
+            setBit(seeds, 0, y, i);
+          }
+          if (rng.nextInt(6) == 0) {
+            setBit(seeds, 15, y, i);
+          }
+        }
+      }
+      for (int w = 0; w < 4; w++) {
+        seeds[height - 1][w] |= ~opaque[height - 1][w];
+      }
+      long[][] expected = referenceBfs(opaque, seeds, height);
+      long[][] actual = ChunkShell.floodFillExterior(opaque, seeds, height);
+      for (int y = 0; y < height; y++) {
+        assertArrayEquals(expected[y], actual[y], "Trial " + trial + " mismatch at y=" + y);
+      }
+    }
+  }
+
+  @Test
+  void packBitStorageMatchesSimpleBitStorageSetAcrossWidths() {
+    Random rng = new Random(999L);
+    int[] values = new int[4096];
+    for (int bits = 1; bits <= 15; bits++) {
+      int bound = 1 << bits;
+      for (int i = 0; i < values.length; i++) {
+        values[i] = rng.nextInt(bound);
+      }
+      SimpleBitStorage reference = new SimpleBitStorage(bits, 4096);
+      for (int i = 0; i < values.length; i++) {
+        reference.set(i, values[i]);
+      }
+      SimpleBitStorage packed = new SimpleBitStorage(bits, 4096);
+      ChunkShell.packBitStorage(packed, values);
+      assertArrayEquals(reference.getRaw(), packed.getRaw(), "Mismatch for bits=" + bits);
+    }
+  }
+
+  private static long[][] referenceBfs(long[][] opaque, long[][] seeds, int height) {
+    long[][] visited = new long[height][4];
+    ArrayDeque<Integer> queue = new ArrayDeque<>();
+    for (int y = 0; y < height; y++) {
+      for (int z = 0; z < 16; z++) {
+        for (int x = 0; x < 16; x++) {
+          if (getBit(seeds, x, y, z) && !getBit(opaque, x, y, z) && !getBit(visited, x, y, z)) {
+            setBit(visited, x, y, z);
+            queue.add((y << 8) | (z << 4) | x);
+          }
+        }
+      }
+    }
+    int[][] dirs = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    while (!queue.isEmpty()) {
+      int encoded = queue.poll();
+      int x = encoded & 15;
+      int z = (encoded >>> 4) & 15;
+      int y = encoded >>> 8;
+      for (int[] d : dirs) {
+        int nx = x + d[0];
+        int ny = y + d[1];
+        int nz = z + d[2];
+        if (nx >= 0 && nx < 16 && nz >= 0 && nz < 16 && ny >= 0 && ny < height
+          && !getBit(opaque, nx, ny, nz) && !getBit(visited, nx, ny, nz)) {
+          setBit(visited, nx, ny, nz);
+          queue.add((ny << 8) | (nz << 4) | nx);
+        }
+      }
+    }
+    return visited;
   }
 }

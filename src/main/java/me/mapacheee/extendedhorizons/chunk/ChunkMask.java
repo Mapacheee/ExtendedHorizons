@@ -128,7 +128,8 @@ final class ChunkMask {
       }
     }
     for (int index = 0; index < indices.length; index++) {
-      storage.set(index, remap[indices[index]]);
+      indices[index] = remap[indices[index]];
     }
+    ChunkShell.packBitStorage(storage, indices);
   }
 }
