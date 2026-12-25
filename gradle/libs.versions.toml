@@ -1,5 +1,5 @@
 [versions]
-mapacheeelib = "1.1.1-SNAPSHOT"
+mapacheeelib = "1.1.3-SNAPSHOT"
 fawe = "2.16.2"
 paper-dev-bundle = "26.3.build.175-stable"
 checkstyle = "10.12.5"
