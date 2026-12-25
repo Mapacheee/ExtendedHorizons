@@ -37,6 +37,8 @@ jobs:
           token: ${{ secrets.GH_TOKEN || github.token }}
 
       - name: Publish Winter to MavenLocal
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_21_X64 }}
         run: |
           cd deps/winter
           chmod +x gradlew
@@ -51,6 +53,8 @@ jobs:
           token: ${{ secrets.GH_TOKEN || github.token }}
 
       - name: Publish Winter Configuration to MavenLocal
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_21_X64 }}
         run: |
           cd deps/winter-configuration
           chmod +x gradlew
