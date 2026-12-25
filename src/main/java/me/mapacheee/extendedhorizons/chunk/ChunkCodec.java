@@ -2,6 +2,7 @@ package me.mapacheee.extendedhorizons.chunk;
 
 import me.mapacheee.extendedhorizons.compat.BiomeAccess;
 import me.mapacheee.extendedhorizons.compat.BlockEntityAccess;
+import me.mapacheee.extendedhorizons.compat.ChunkHash;
 import me.mapacheee.extendedhorizons.compat.LightPacketAccess;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
@@ -45,6 +46,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.EnumMap;
 import java.util.List;
@@ -59,8 +61,9 @@ final class ChunkCodec {
   private static final int STARLIGHT_STATE_UNINIT = 1;
   private static final int STARLIGHT_STATE_INIT = 2;
   private static final int STARLIGHT_STATE_HIDDEN = 3;
-  private static final long HASH_C1 = 0x87c37b91114253d5L;
-  private static final long HASH_C2 = 0x4cf5ad432745937fL;
+  private static final Heightmap.Types[] CLIENT_HEIGHTMAPS = Arrays.stream(Heightmap.Types.values())
+    .filter(Heightmap.Types::sendToClient)
+    .toArray(Heightmap.Types[]::new);
   private static final DataLayer EMPTY_LIGHT = new DataLayer();
   private static final Map<ServerLevel, EmptyTemplate> EMPTY_TEMPLATES = new MapMaker().weakKeys().makeMap();
   private static final ChunkPacketFactory CHUNK_PACKET_FACTORY = resolveChunkPacketFactory();
@@ -392,15 +395,7 @@ final class ChunkCodec {
 
   private static boolean isFullLight(DataLayer layer) {
     byte[] data = layer.getData();
-    if (data.length != 2048) {
-      return false;
-    }
-    for (byte value : data) {
-      if (value != (byte) 0xFF) {
-        return false;
-      }
-    }
-    return true;
+    return data.length == 2048 && ChunkHash.isAllByte(data, (byte) 0xFF);
   }
 
   // A missing light layer, an explicit zero and full skylight have different
@@ -564,137 +559,12 @@ final class ChunkCodec {
   }
 
   private static ChunkData.Signature signature(ByteBuf buffer, int lightStart, int lightBytes) {
-    // Compute 128-bit MurmurHash3 directly over the ByteBuf without allocations or SHA-256 overhead.
-    long t1 = 0L;
-    long t2 = 0L;
-    int tBlocks = lightStart >>> 4;
-    for (int i = 0; i < tBlocks; i++) {
-      int idx = i << 4;
-      long k1 = buffer.getLongLE(idx);
-      long k2 = buffer.getLongLE(idx + 8);
-      k1 *= HASH_C1;
-      k1 = Long.rotateLeft(k1, 31);
-      k1 *= HASH_C2;
-      t1 ^= k1;
-      t1 = Long.rotateLeft(t1, 27);
-      t1 += t2;
-      t1 = t1 * 5 + 0x52dce729L;
-
-      k2 *= HASH_C2;
-      k2 = Long.rotateLeft(k2, 33);
-      k2 *= HASH_C1;
-      t2 ^= k2;
-      t2 = Long.rotateLeft(t2, 31);
-      t2 += t1;
-      t2 = t2 * 5 + 0x38495ab5L;
-    }
-    int tTail = tBlocks << 4;
-    long tk1 = 0L;
-    long tk2 = 0L;
-    switch (lightStart & 15) {
-      case 15: tk2 ^= ((long) buffer.getByte(tTail + 14) & 0xffL) << 48;
-      case 14: tk2 ^= ((long) buffer.getByte(tTail + 13) & 0xffL) << 40;
-      case 13: tk2 ^= ((long) buffer.getByte(tTail + 12) & 0xffL) << 32;
-      case 12: tk2 ^= ((long) buffer.getByte(tTail + 11) & 0xffL) << 24;
-      case 11: tk2 ^= ((long) buffer.getByte(tTail + 10) & 0xffL) << 16;
-      case 10: tk2 ^= ((long) buffer.getByte(tTail + 9) & 0xffL) << 8;
-      case 9:  tk2 ^= ((long) buffer.getByte(tTail + 8) & 0xffL);
-               tk2 *= HASH_C2;
-               tk2 = Long.rotateLeft(tk2, 33);
-               tk2 *= HASH_C1;
-               t2 ^= tk2;
-      case 8:  tk1 ^= ((long) buffer.getByte(tTail + 7) & 0xffL) << 56;
-      case 7:  tk1 ^= ((long) buffer.getByte(tTail + 6) & 0xffL) << 48;
-      case 6:  tk1 ^= ((long) buffer.getByte(tTail + 5) & 0xffL) << 40;
-      case 5:  tk1 ^= ((long) buffer.getByte(tTail + 4) & 0xffL) << 32;
-      case 4:  tk1 ^= ((long) buffer.getByte(tTail + 3) & 0xffL) << 24;
-      case 3:  tk1 ^= ((long) buffer.getByte(tTail + 2) & 0xffL) << 16;
-      case 2:  tk1 ^= ((long) buffer.getByte(tTail + 1) & 0xffL) << 8;
-      case 1:  tk1 ^= ((long) buffer.getByte(tTail) & 0xffL);
-               tk1 *= HASH_C1;
-               tk1 = Long.rotateLeft(tk1, 31);
-               tk1 *= HASH_C2;
-               t1 ^= tk1;
-    }
-    t1 ^= lightStart;
-    t2 ^= lightStart;
-    t1 += t2;
-    t2 += t1;
-    t1 = fmix64(t1);
-    t2 = fmix64(t2);
-    t1 += t2;
-    t2 += t1;
-
-    long l1 = 0L;
-    long l2 = 0L;
-    int lBlocks = lightBytes >>> 4;
-    for (int i = 0; i < lBlocks; i++) {
-      int idx = lightStart + (i << 4);
-      long k1 = buffer.getLongLE(idx);
-      long k2 = buffer.getLongLE(idx + 8);
-      k1 *= HASH_C1;
-      k1 = Long.rotateLeft(k1, 31);
-      k1 *= HASH_C2;
-      l1 ^= k1;
-      l1 = Long.rotateLeft(l1, 27);
-      l1 += l2;
-      l1 = l1 * 5 + 0x52dce729L;
-
-      k2 *= HASH_C2;
-      k2 = Long.rotateLeft(k2, 33);
-      k2 *= HASH_C1;
-      l2 ^= k2;
-      l2 = Long.rotateLeft(l2, 31);
-      l2 += l1;
-      l2 = l2 * 5 + 0x38495ab5L;
-    }
-    int lTail = lightStart + (lBlocks << 4);
-    long lk1 = 0L;
-    long lk2 = 0L;
-    switch (lightBytes & 15) {
-      case 15: lk2 ^= ((long) buffer.getByte(lTail + 14) & 0xffL) << 48;
-      case 14: lk2 ^= ((long) buffer.getByte(lTail + 13) & 0xffL) << 40;
-      case 13: lk2 ^= ((long) buffer.getByte(lTail + 12) & 0xffL) << 32;
-      case 12: lk2 ^= ((long) buffer.getByte(lTail + 11) & 0xffL) << 24;
-      case 11: lk2 ^= ((long) buffer.getByte(lTail + 10) & 0xffL) << 16;
-      case 10: lk2 ^= ((long) buffer.getByte(lTail + 9) & 0xffL) << 8;
-      case 9:  lk2 ^= ((long) buffer.getByte(lTail + 8) & 0xffL);
-               lk2 *= HASH_C2;
-               lk2 = Long.rotateLeft(lk2, 33);
-               lk2 *= HASH_C1;
-               l2 ^= lk2;
-      case 8:  lk1 ^= ((long) buffer.getByte(lTail + 7) & 0xffL) << 56;
-      case 7:  lk1 ^= ((long) buffer.getByte(lTail + 6) & 0xffL) << 48;
-      case 6:  lk1 ^= ((long) buffer.getByte(lTail + 5) & 0xffL) << 40;
-      case 5:  lk1 ^= ((long) buffer.getByte(lTail + 4) & 0xffL) << 32;
-      case 4:  lk1 ^= ((long) buffer.getByte(lTail + 3) & 0xffL) << 24;
-      case 3:  lk1 ^= ((long) buffer.getByte(lTail + 2) & 0xffL) << 16;
-      case 2:  lk1 ^= ((long) buffer.getByte(lTail + 1) & 0xffL) << 8;
-      case 1:  lk1 ^= ((long) buffer.getByte(lTail) & 0xffL);
-               lk1 *= HASH_C1;
-               lk1 = Long.rotateLeft(lk1, 31);
-               lk1 *= HASH_C2;
-               l1 ^= lk1;
-    }
-    l1 ^= lightBytes;
-    l2 ^= lightBytes;
-    l1 += l2;
-    l2 += l1;
-    l1 = fmix64(l1);
-    l2 = fmix64(l2);
-    l1 += l2;
-    l2 += l1;
-
-    return new ChunkData.Signature(t1, t2, l1, l2, lightBytes);
-  }
-
-  private static long fmix64(long k) {
-    k ^= k >>> 33;
-    k *= 0xff51afd7ed558ccdL;
-    k ^= k >>> 33;
-    k *= 0xc4ceb9fe1a85ec53L;
-    k ^= k >>> 33;
-    return k;
+    long[] out = new long[2];
+    ChunkHash.hash128(buffer, 0, lightStart, out);
+    long t1 = out[0];
+    long t2 = out[1];
+    ChunkHash.hash128(buffer, lightStart, lightBytes, out);
+    return new ChunkData.Signature(t1, t2, out[0], out[1], lightBytes);
   }
 
   private static DataLayer light(DataLayer data, int state) {
@@ -709,13 +579,10 @@ final class ChunkCodec {
 
   private static void writeHeightmaps(RegistryFriendlyByteBuf output, ServerLevel level,
     LevelChunkSection[] sections, Map<Heightmap.Types, long[]> stored) {
-    Map<Heightmap.Types, long[]> maps = new EnumMap<>(Heightmap.Types.class);
     int bits = Mth.ceillog2(level.getHeight() + 1);
     int expectedLength = (256 + (64 / bits) - 1) / (64 / bits);
-    for (Heightmap.Types type : Heightmap.Types.values()) {
-      if (!type.sendToClient()) {
-        continue;
-      }
+    output.writeVarInt(CLIENT_HEIGHTMAPS.length);
+    for (Heightmap.Types type : CLIENT_HEIGHTMAPS) {
       long[] heights = stored.get(type);
       if (heights == null || heights.length != expectedLength) {
         SimpleBitStorage rebuilt = new SimpleBitStorage(bits, 256);
@@ -742,13 +609,9 @@ final class ChunkCodec {
         }
         heights = rebuilt.getRaw();
       }
-      maps.put(type, heights);
-    }
-    output.writeVarInt(maps.size());
-    maps.forEach((type, heights) -> {
       Heightmap.Types.STREAM_CODEC.encode(output, type);
       ByteBufCodecs.LONG_ARRAY.encode(output, heights);
-    });
+    }
   }
 
   private static List<EntityRecord> diskBlockEntities(ServerLevel level, SerializableChunkData data,

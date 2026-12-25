@@ -1,8 +1,9 @@
 package me.mapacheee.extendedhorizons.view;
 
-import io.netty.buffer.ByteBuf;
-import net.minecraft.network.VarInt;
 import com.google.common.collect.MapMaker;
+import io.netty.buffer.ByteBuf;
+import me.mapacheee.extendedhorizons.compat.ChunkHash;
+import net.minecraft.network.VarInt;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -10,9 +11,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
 final class CompressionCache {
-
-  private static final long C1 = 0x87c37b91114253d5L;
-  private static final long C2 = 0x4cf5ad432745937fL;
 
   private final ConcurrentHashMap<Key, Entry> entries = new ConcurrentHashMap<>();
   private final Map<Object, Alias> packets = new MapMaker().weakKeys().makeMap();
@@ -32,6 +30,9 @@ final class CompressionCache {
     Key key = hashKey(source, threshold);
     Entry entry = this.entries.get(key);
     if (entry != null) {
+      if (!entry.recent) {
+        entry.recent = true;
+      }
       this.hits.increment();
       return new Lookup(key, entry.data());
     }
@@ -47,6 +48,9 @@ final class CompressionCache {
     Entry entry = this.entries.get(alias.key());
     if (entry == null) {
       return null;
+    }
+    if (!entry.recent) {
+      entry.recent = true;
     }
     this.hits.increment();
     this.encodedHits.increment();
@@ -81,14 +85,29 @@ final class CompressionCache {
       this.entries.put(key, entry);
       this.bytes += weight;
       if (this.bytes > this.maxBytes) {
-        var iterator = this.order.entrySet().iterator();
-        while (this.bytes > this.maxBytes) {
-          var removed = iterator.next();
-          this.entries.remove(removed.getKey(), removed.getValue());
-          this.bytes -= removed.getValue().weight();
-          iterator.remove();
-        }
+        this.evictLocked();
       }
+    }
+  }
+
+  private void evictLocked() {
+    // Second-chance (Clock) eviction: give recently hit entries one reprieve before evicting.
+    int maxRequeued = this.order.size();
+    int requeued = 0;
+    while (this.bytes > this.maxBytes && !this.order.isEmpty()) {
+      var iterator = this.order.entrySet().iterator();
+      var candidate = iterator.next();
+      Key key = candidate.getKey();
+      Entry entry = candidate.getValue();
+      iterator.remove();
+      if (entry.recent && requeued < maxRequeued) {
+        entry.recent = false;
+        this.order.put(key, entry);
+        requeued++;
+        continue;
+      }
+      this.entries.remove(key, entry);
+      this.bytes -= entry.weight();
     }
   }
 
@@ -104,8 +123,8 @@ final class CompressionCache {
   }
 
   // Paper collects native heightmaps into a HashMap. Decoded snapshots use
-  // enum order. On a same-size mismatch, compare again in snapshot order,
-  // keeping the wire packet and the compression cache byte-for-byte intact.
+  // enum order. On a same-size mismatch, hash the slices directly in snapshot
+  // order without allocating or copying the packet buffer.
   static boolean matchesOrderedHeightmaps(ByteBuf source, Key expected) {
     if (source.readableBytes() != expected.size()) {
       return false;
@@ -145,102 +164,24 @@ final class CompressionCache {
       // A protocol translator can replace the packet format. Fail open.
       return false;
     }
-    ByteBuf sorted = source.alloc().buffer(expected.size(), expected.size());
-    try {
-      sorted.writeBytes(input, start, entries - start);
-      for (int i = 0; i < offsets.length; i += 2) {
-        if (offsets[i] != 0) {
-          sorted.writeBytes(input, offsets[i], offsets[i + 1]);
-        }
+    ChunkHash.StreamHasher hasher = new ChunkHash.StreamHasher();
+    hasher.update(source, start, entries - start);
+    for (int i = 0; i < offsets.length; i += 2) {
+      if (offsets[i] != 0) {
+        hasher.update(source, offsets[i], offsets[i + 1]);
       }
-      sorted.writeBytes(input);
-      return hashKey(sorted, expected.threshold()).equals(expected);
-    } finally {
-      sorted.release();
     }
+    hasher.update(source, input.readerIndex(), input.readableBytes());
+    long[] out = new long[2];
+    hasher.finish(out);
+    return out[0] == expected.a() && out[1] == expected.b();
   }
 
   private static Key hashKey(ByteBuf source, int threshold) {
     int length = source.readableBytes();
-    int readerIndex = source.readerIndex();
-    long h1 = 0;
-    long h2 = 0;
-    int nblocks = length / 16;
-    for (int i = 0; i < nblocks; i++) {
-      int idx = readerIndex + i * 16;
-      long k1 = source.getLongLE(idx);
-      long k2 = source.getLongLE(idx + 8);
-
-      k1 *= C1;
-      k1 = Long.rotateLeft(k1, 31);
-      k1 *= C2;
-      h1 ^= k1;
-
-      h1 = Long.rotateLeft(h1, 27);
-      h1 += h2;
-      h1 = h1 * 5 + 0x52dce729L;
-
-      k2 *= C2;
-      k2 = Long.rotateLeft(k2, 33);
-      k2 *= C1;
-      h2 ^= k2;
-
-      h2 = Long.rotateLeft(h2, 31);
-      h2 += h1;
-      h2 = h2 * 5 + 0x38495ab5L;
-    }
-
-    int tail = readerIndex + nblocks * 16;
-    long k1 = 0;
-    long k2 = 0;
-    switch (length & 15) {
-      case 15: k2 ^= ((long) source.getByte(tail + 14) & 0xffL) << 48;
-      case 14: k2 ^= ((long) source.getByte(tail + 13) & 0xffL) << 40;
-      case 13: k2 ^= ((long) source.getByte(tail + 12) & 0xffL) << 32;
-      case 12: k2 ^= ((long) source.getByte(tail + 11) & 0xffL) << 24;
-      case 11: k2 ^= ((long) source.getByte(tail + 10) & 0xffL) << 16;
-      case 10: k2 ^= ((long) source.getByte(tail + 9) & 0xffL) << 8;
-      case 9:  k2 ^= ((long) source.getByte(tail + 8) & 0xffL);
-               k2 *= C2;
-               k2 = Long.rotateLeft(k2, 33);
-               k2 *= C1;
-               h2 ^= k2;
-      case 8:  k1 ^= ((long) source.getByte(tail + 7) & 0xffL) << 56;
-      case 7:  k1 ^= ((long) source.getByte(tail + 6) & 0xffL) << 48;
-      case 6:  k1 ^= ((long) source.getByte(tail + 5) & 0xffL) << 40;
-      case 5:  k1 ^= ((long) source.getByte(tail + 4) & 0xffL) << 32;
-      case 4:  k1 ^= ((long) source.getByte(tail + 3) & 0xffL) << 24;
-      case 3:  k1 ^= ((long) source.getByte(tail + 2) & 0xffL) << 16;
-      case 2:  k1 ^= ((long) source.getByte(tail + 1) & 0xffL) << 8;
-      case 1:  k1 ^= ((long) source.getByte(tail) & 0xffL);
-               k1 *= C1;
-               k1 = Long.rotateLeft(k1, 31);
-               k1 *= C2;
-               h1 ^= k1;
-    }
-
-    h1 ^= length;
-    h2 ^= length;
-
-    h1 += h2;
-    h2 += h1;
-
-    h1 = fmix64(h1);
-    h2 = fmix64(h2);
-
-    h1 += h2;
-    h2 += h1;
-
-    return new Key(threshold, length, h1, h2);
-  }
-
-  private static long fmix64(long k) {
-    k ^= k >>> 33;
-    k *= 0xff51afd7ed558ccdL;
-    k ^= k >>> 33;
-    k *= 0xc4ceb9fe1a85ec53L;
-    k ^= k >>> 33;
-    return k;
+    long[] out = new long[2];
+    ChunkHash.hash128(source, source.readerIndex(), length, out);
+    return new Key(threshold, length, out[0], out[1]);
   }
 
   record Key(int threshold, int size, long a, long b) {}
@@ -249,7 +190,18 @@ final class CompressionCache {
 
   private record Alias(int packetId, Key key) {}
 
-  private record Entry(byte[] data) {
+  private static final class Entry {
+    private final byte[] data;
+    private boolean recent;
+
+    private Entry(byte[] data) {
+      this.data = data;
+    }
+
+    byte[] data() {
+      return this.data;
+    }
+
     int weight() {
       return this.data.length + 192;
     }

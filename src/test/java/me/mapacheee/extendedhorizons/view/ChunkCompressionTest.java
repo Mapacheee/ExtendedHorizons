@@ -7,6 +7,7 @@ import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.MessageToByteEncoder;
 import me.mapacheee.extendedhorizons.chunk.ChunkData;
+import me.mapacheee.extendedhorizons.compat.ChunkHash;
 import me.mapacheee.extendedhorizons.compat.LightPacketAccess;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import net.minecraft.core.RegistryAccess;
@@ -17,8 +18,12 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import org.junit.jupiter.api.Test;
 
+import java.util.Random;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -106,6 +111,103 @@ class ChunkCompressionTest {
       assertEquals(estimate, metrics.estimatedTerrainBytes.sum());
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  @Test
+  void chunkHashMatchesAcrossHeapDirectSlicedAndCompositeBuffers() {
+    Random rng = new Random(12345L);
+    long[] expected = new long[2];
+    long[] actual = new long[2];
+    int[] lengths = new int[514];
+    for (int i = 0; i <= 512; i++) {
+      lengths[i] = i;
+    }
+    lengths[513] = 32768;
+
+    for (int length : lengths) {
+      byte[] raw = new byte[length];
+      rng.nextBytes(raw);
+      ByteBuf heap = Unpooled.wrappedBuffer(raw);
+      ByteBuf direct = Unpooled.directBuffer(length).writeBytes(raw);
+      ByteBuf padded = Unpooled.directBuffer(length + 7);
+      padded.writeZero(3).writeBytes(raw).writeZero(4);
+      ByteBuf sliced = padded.slice(3, length);
+      int split = length / 2;
+      ByteBuf composite = Unpooled.wrappedBuffer(
+        Unpooled.wrappedBuffer(raw, 0, split),
+        Unpooled.directBuffer(length - split).writeBytes(raw, split, length - split)
+      );
+      try {
+        ChunkHash.hash128(heap, 0, length, expected);
+        ChunkHash.hash128(direct, 0, length, actual);
+        assertArrayEquals(expected, actual, "direct mismatch for len=" + length);
+        ChunkHash.hash128(sliced, 0, length, actual);
+        assertArrayEquals(expected, actual, "sliced mismatch for len=" + length);
+        ChunkHash.hash128(composite, 0, length, actual);
+        assertArrayEquals(expected, actual, "composite mismatch for len=" + length);
+      } finally {
+        heap.release();
+        direct.release();
+        padded.release();
+        composite.release();
+      }
+    }
+  }
+
+  @Test
+  void orderedHeightmapsMatchAcrossSliceAlignments() {
+    var cache = new CompressionCache(4096);
+    for (int pad = 0; pad < 16; pad++) {
+      ByteBuf snapshot = Unpooled.buffer();
+      ByteBuf nativeBuf = Unpooled.directBuffer();
+      try {
+        snapshot.writeByte(40).writeLong(123).writeByte(2);
+        snapshot.writeByte(1).writeByte(1).writeLong(11);
+        snapshot.writeByte(4).writeByte(1).writeLong(44);
+        snapshot.writeZero(pad);
+        snapshot.writeInt(789);
+        var expected = cache.lookup(snapshot, 256).key();
+
+        nativeBuf.writeZero(pad).skipBytes(pad);
+        nativeBuf.writeByte(40).writeLong(123).writeByte(2);
+        nativeBuf.writeByte(4).writeByte(1).writeLong(44);
+        nativeBuf.writeByte(1).writeByte(1).writeLong(11);
+        nativeBuf.writeZero(pad);
+        nativeBuf.writeInt(789);
+        assertTrue(CompressionCache.matchesOrderedHeightmaps(nativeBuf, expected), "Mismatch for pad=" + pad);
+        assertEquals(pad, nativeBuf.readerIndex());
+      } finally {
+        snapshot.release();
+        nativeBuf.release();
+      }
+    }
+  }
+
+  @Test
+  void secondChanceEvictionRetainsHotEntryOverColdEntries() {
+    // Each entry with 10-byte payload weighs 202 bytes; capacity fits exactly 2 entries.
+    var cache = new CompressionCache(420);
+    ByteBuf b1 = Unpooled.wrappedBuffer(new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+    ByteBuf b2 = Unpooled.wrappedBuffer(new byte[]{11, 12, 13, 14, 15, 16, 17, 18, 19, 20});
+    ByteBuf b3 = Unpooled.wrappedBuffer(new byte[]{21, 22, 23, 24, 25, 26, 27, 28, 29, 30});
+    try {
+      var l1 = cache.lookup(b1, 256);
+      cache.store(l1, b1);
+      var l2 = cache.lookup(b2, 256);
+      cache.store(l2, b2);
+      // Mark entry 1 as recently used (entry 2 stays cold).
+      assertNotNull(cache.lookup(b1, 256).data());
+      // Storing entry 3 must evict cold entry 2 and retain hot entry 1.
+      var l3 = cache.lookup(b3, 256);
+      cache.store(l3, b3);
+      assertNotNull(cache.lookup(b1, 256).data());
+      assertNull(cache.lookup(b2, 256).data());
+      assertNotNull(cache.lookup(b3, 256).data());
+    } finally {
+      b1.release();
+      b2.release();
+      b3.release();
     }
   }
 
