@@ -15,12 +15,46 @@ jobs:
       - name: Checkout ExtendedHorizons
         uses: actions/checkout@v4
 
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
       - name: Set up JDK 25
         uses: actions/setup-java@v4
         with:
           java-version: '25'
           distribution: 'temurin'
           cache: 'gradle'
+
+      - name: Checkout Winter
+        uses: actions/checkout@v4
+        with:
+          repository: Mapacheee/winter
+          ref: fix/folia-shutdown
+          path: deps/winter
+          token: ${{ secrets.GH_TOKEN || github.token }}
+
+      - name: Publish Winter to MavenLocal
+        run: |
+          cd deps/winter
+          chmod +x gradlew
+          ./gradlew :core:publishToMavenLocal :paper:publishToMavenLocal -Pversion=3.0.1-folia-SNAPSHOT --no-daemon
+
+      - name: Checkout Winter Configuration
+        uses: actions/checkout@v4
+        with:
+          repository: Mapacheee/configuration
+          ref: master
+          path: deps/winter-configuration
+          token: ${{ secrets.GH_TOKEN || github.token }}
+
+      - name: Publish Winter Configuration to MavenLocal
+        run: |
+          cd deps/winter-configuration
+          chmod +x gradlew
+          ./gradlew publishToMavenLocal --no-daemon
 
       - name: Checkout MapacheeeLib
         uses: actions/checkout@v4
