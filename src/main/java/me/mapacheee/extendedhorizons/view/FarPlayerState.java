@@ -12,7 +12,6 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.component.SwingAnimation;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -155,7 +154,7 @@ final class FarPlayerState {
     }
   }
 
-  record Swing(InteractionHand hand, SwingAnimation animation, long at) {}
+  record Swing(InteractionHand hand, Object animation, long at) {}
 
   private static final class Metadata {
 

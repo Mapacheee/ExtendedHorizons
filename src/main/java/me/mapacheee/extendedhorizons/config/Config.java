@@ -2,8 +2,8 @@ package me.mapacheee.extendedhorizons.config;
 
 import com.thewinterframework.configurate.config.Configurate;
 import com.thewinterframework.configurate.config.OptionalNode;
+import me.mapacheee.extendedhorizons.compat.RegistryLookup;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.block.Block;
 import org.spongepowered.configurate.objectmapping.ConfigSerializable;
 import org.spongepowered.configurate.objectmapping.meta.Setting;
@@ -107,8 +107,7 @@ public record Config(
     }
 
     private static Block block(String value) {
-      Identifier id = Identifier.tryParse(value);
-      Block block = id == null ? null : BuiltInRegistries.BLOCK.getOptional(id).orElse(null);
+      Block block = RegistryLookup.getOptional(BuiltInRegistries.BLOCK, value).orElse(null);
       if (block == null || block.defaultBlockState().isAir()) {
         throw new IllegalArgumentException("Invalid block in anti-xray.hidden-blocks: " + value);
       }

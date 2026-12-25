@@ -2,13 +2,13 @@ package me.mapacheee.extendedhorizons.chunk;
 
 import io.netty.buffer.ByteBufUtil;
 import it.unimi.dsi.fastutil.shorts.ShortOpenHashSet;
-import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import me.mapacheee.extendedhorizons.compat.BiomeAccess;
+import me.mapacheee.extendedhorizons.compat.BlockEntityAccess;
+import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.protocol.Packet;
-import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.server.level.ServerLevel;
@@ -86,7 +86,7 @@ public record ChunkDelta(List<Packet<?>> packets, int bytes) {
         BlockEntity old = oldEntities.get(entry.getKey());
         if (!entity.equals(old) && (entity.tag() != null || old != null)) {
           CompoundTag tag = entity.tag() == null ? new CompoundTag() : entity.tag();
-          packets.add(new ClientboundBlockEntityDataPacket(entry.getKey(), entity.type(), tag));
+          packets.add(BlockEntityAccess.dataPacket(entry.getKey(), entity.type(), tag, level.registryAccess()));
           bytes += 16 + tag.sizeInBytes();
         }
       }

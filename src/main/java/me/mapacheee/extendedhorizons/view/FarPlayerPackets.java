@@ -32,18 +32,20 @@ import java.util.function.ToIntFunction;
 
 final class FarPlayerPackets {
 
-  static final EntityType<?> PLAYER = CraftEntityType.bukkitToMinecraft(org.bukkit.entity.EntityType.PLAYER);
-
   private static final String GAME = "net.minecraft.network.protocol.game.";
   private static final ThreadLocal<FriendlyByteBuf> SMALL_BUFFER = ThreadLocal.withInitial(
     () -> new FriendlyByteBuf(Unpooled.buffer(16)));
   private static final AttackDetector ATTACK_DETECTOR = resolveAttackDetector();
-  private static final Function<ItemStack, SwingAnimation> ANIMATION_RESOLVER = resolveAnimation();
+  private static final Function<ItemStack, Object> ANIMATION_RESOLVER = resolveAnimation();
   private static final SwingPacketFactory SWING_FACTORY = resolveSwingFactory();
   private static final PositionPacketFactory POSITION_FACTORY = resolvePositionFactory();
   private static final EntityIdAllocator ENTITY_ID_ALLOCATOR = resolveEntityIdAllocator();
 
   private FarPlayerPackets() {}
+
+  static EntityType<?> playerType() {
+    return PlayerType.VALUE;
+  }
 
   static int nextEntityId(World world) {
     return ENTITY_ID_ALLOCATOR.next(Bukkit.getUnsafe(), world);
@@ -53,7 +55,7 @@ final class FarPlayerPackets {
     return ATTACK_DETECTOR.matches(message, replicas);
   }
 
-  static SwingAnimation animation(ItemStack item) {
+  static Object animation(ItemStack item) {
     return ANIMATION_RESOLVER.apply(item);
   }
 
@@ -84,21 +86,21 @@ final class FarPlayerPackets {
 
   private static AttackDetector resolveAttackDetector() {
     if (exists(GAME + "ServerboundAttackPacket")) {
-      return (message, replicas) -> message instanceof ServerboundAttackPacket attack && replicas.contains(attack.entityId());
+      return ModernAttack.detector();
     }
     return (message, replicas) -> false;
   }
 
-  private static Function<ItemStack, SwingAnimation> resolveAnimation() {
+  private static Function<ItemStack, Object> resolveAnimation() {
     if (exists(GAME + "ClientboundSwingAnimationPacket")) {
-      return ItemStack::getAttackAnimation;
+      return ModernSwing.animationResolver();
     }
     return item -> null;
   }
 
   private static SwingPacketFactory resolveSwingFactory() {
     if (exists(GAME + "ClientboundSwingAnimationPacket")) {
-      return (id, swing) -> new ClientboundSwingAnimationPacket(id, swing.hand(), swing.animation());
+      return ModernSwing.swingFactory();
     }
     return (id, swing) -> {
       FriendlyByteBuf buffer = SMALL_BUFFER.get();
@@ -110,23 +112,10 @@ final class FarPlayerPackets {
   }
 
   private static PositionPacketFactory resolvePositionFactory() {
-    var lookup = MethodHandles.lookup();
     if (exists("net.minecraft.world.entity.PositionPath")) {
-      try {
-        MethodType ctor = MethodType.methodType(void.class, int.class, PositionPath.class,
-          float.class, float.class, float.class, boolean.class);
-        var factory = (HeadYawPositionFactory) LambdaMetafactory.metafactory(lookup, "create",
-          MethodType.methodType(HeadYawPositionFactory.class), ctor.changeReturnType(ClientboundEntityPositionSyncPacket.class),
-          lookup.findConstructor(ClientboundEntityPositionSyncPacket.class, ctor),
-          ctor.changeReturnType(ClientboundEntityPositionSyncPacket.class)).getTarget().invokeExact();
-        return snapshot -> factory.create(snapshot.id(), PositionPath.of(new Vec3(snapshot.x(), snapshot.y(), snapshot.z())),
-          snapshot.yaw(), snapshot.pitch(), snapshot.headYaw(), snapshot.onGround());
-      } catch (NoSuchMethodException ignored) {
-        // Earlier versions with PositionPath send head rotation separately.
-      } catch (Throwable failure) {
-        throw new IllegalStateException("Cannot resolve entity position packet", failure);
-      }
+      return ModernPosition.resolve();
     }
+    var lookup = MethodHandles.lookup();
     try {
       MethodType ctorType = MethodType.methodType(void.class, int.class, PositionMoveRotation.class, boolean.class);
       MethodHandle target = lookup.findConstructor(ClientboundEntityPositionSyncPacket.class, ctorType);
@@ -144,14 +133,8 @@ final class FarPlayerPackets {
         new PositionMoveRotation(new Vec3(targetSnapshot.x(), targetSnapshot.y(), targetSnapshot.z()),
           Vec3.ZERO, targetSnapshot.yaw(), targetSnapshot.pitch()),
         targetSnapshot.onGround());
-    } catch (Throwable ignored) {
-      return targetSnapshot -> new ClientboundEntityPositionSyncPacket(
-        targetSnapshot.id(),
-        PositionPath.of(new Vec3(targetSnapshot.x(), targetSnapshot.y(), targetSnapshot.z())),
-        targetSnapshot.yaw(),
-        targetSnapshot.pitch(),
-        targetSnapshot.onGround()
-      );
+    } catch (Throwable failure) {
+      throw new IllegalStateException("Cannot resolve entity position packet", failure);
     }
   }
 
@@ -171,6 +154,67 @@ final class FarPlayerPackets {
       ToIntFunction<UnsafeValues> legacy = (ToIntFunction<UnsafeValues>) site.getTarget().invokeExact();
       return (unsafe, world) -> legacy.applyAsInt(unsafe);
     } catch (Throwable ignored) {
+      return ModernEntityId.allocator();
+    }
+  }
+
+  // Lazy holder classes isolate version-specific NMS types from FarPlayerPackets initialization.
+  private static final class PlayerType {
+    static final EntityType<?> VALUE = CraftEntityType.bukkitToMinecraft(org.bukkit.entity.EntityType.PLAYER);
+  }
+
+  private static final class ModernAttack {
+    static AttackDetector detector() {
+      return (message, replicas) -> message instanceof ServerboundAttackPacket attack && replicas.contains(attack.entityId());
+    }
+  }
+
+  private static final class ModernSwing {
+    static Function<ItemStack, Object> animationResolver() {
+      return ItemStack::getAttackAnimation;
+    }
+
+    static SwingPacketFactory swingFactory() {
+      return (id, swing) -> new ClientboundSwingAnimationPacket(id, swing.hand(), (SwingAnimation) swing.animation());
+    }
+  }
+
+  private static final class ModernPosition {
+    static PositionPacketFactory resolve() {
+      var lookup = MethodHandles.lookup();
+      try {
+        MethodType ctor = MethodType.methodType(void.class, int.class, PositionPath.class,
+          float.class, float.class, float.class, boolean.class);
+        var factory = (HeadYawPositionFactory) LambdaMetafactory.metafactory(lookup, "create",
+          MethodType.methodType(HeadYawPositionFactory.class),
+          ctor.changeReturnType(ClientboundEntityPositionSyncPacket.class),
+          lookup.findConstructor(ClientboundEntityPositionSyncPacket.class, ctor),
+          ctor.changeReturnType(ClientboundEntityPositionSyncPacket.class)).getTarget().invokeExact();
+        return snapshot -> factory.create(snapshot.id(),
+          PositionPath.of(new Vec3(snapshot.x(), snapshot.y(), snapshot.z())),
+          snapshot.yaw(), snapshot.pitch(), snapshot.headYaw(), snapshot.onGround());
+      } catch (NoSuchMethodException ignored) {
+        return snapshot -> new ClientboundEntityPositionSyncPacket(
+          snapshot.id(),
+          PositionPath.of(new Vec3(snapshot.x(), snapshot.y(), snapshot.z())),
+          snapshot.yaw(),
+          snapshot.pitch(),
+          snapshot.onGround()
+        );
+      } catch (Throwable failure) {
+        throw new IllegalStateException("Cannot resolve entity position packet", failure);
+      }
+    }
+
+    @FunctionalInterface
+    private interface HeadYawPositionFactory {
+      ClientboundEntityPositionSyncPacket create(int id, PositionPath position, float yaw, float pitch,
+        float headYaw, boolean onGround);
+    }
+  }
+
+  private static final class ModernEntityId {
+    static EntityIdAllocator allocator() {
       return UnsafeValues::nextEntityId;
     }
   }
@@ -193,12 +237,6 @@ final class FarPlayerPackets {
   @FunctionalInterface
   private interface LegacyPositionFactory {
     ClientboundEntityPositionSyncPacket create(int id, PositionMoveRotation movement, boolean onGround);
-  }
-
-  @FunctionalInterface
-  private interface HeadYawPositionFactory {
-    ClientboundEntityPositionSyncPacket create(int id, PositionPath position, float yaw, float pitch,
-      float headYaw, boolean onGround);
   }
 
   @FunctionalInterface

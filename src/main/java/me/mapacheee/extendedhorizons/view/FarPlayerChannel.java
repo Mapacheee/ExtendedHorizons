@@ -134,7 +134,7 @@ final class FarPlayerChannel extends ChannelDuplexHandler {
         this.profiles.remove(uuid);
         this.remove(uuid);
       }
-    } else if (packet instanceof ClientboundAddEntityPacket spawn && spawn.getType() == FarPlayerPackets.PLAYER) {
+    } else if (packet instanceof ClientboundAddEntityPacket spawn && spawn.getType() == FarPlayerPackets.playerType()) {
       this.nativePlayers.add(spawn.getId());
       return this.removeReplica(spawn.getUUID());
     } else if (packet instanceof ClientboundRemoveEntitiesPacket remove) {
@@ -234,7 +234,7 @@ final class FarPlayerChannel extends ChannelDuplexHandler {
             packets = new ArrayList<>();
           }
           packets.add(new ClientboundAddEntityPacket(target.id(), target.uuid(), target.x(), target.y(), target.z(),
-            target.pitch(), target.yaw(), FarPlayerPackets.PLAYER, 0, Vec3.ZERO, target.headYaw()));
+            target.pitch(), target.yaw(), FarPlayerPackets.playerType(), 0, Vec3.ZERO, target.headYaw()));
           packets.add(new ClientboundSetEntityDataPacket(target.id(), target.appearance()));
           if (!target.equipment().isEmpty()) {
             packets.add(new ClientboundSetEquipmentPacket(target.id(), target.equipment(), true));

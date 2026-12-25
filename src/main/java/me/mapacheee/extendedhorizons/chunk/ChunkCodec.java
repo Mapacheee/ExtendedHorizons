@@ -39,6 +39,11 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import net.minecraft.world.level.levelgen.Heightmap;
 
+import java.lang.invoke.CallSite;
+import java.lang.invoke.LambdaMetafactory;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.EnumMap;
@@ -58,6 +63,7 @@ final class ChunkCodec {
   private static final long HASH_C2 = 0x4cf5ad432745937fL;
   private static final DataLayer EMPTY_LIGHT = new DataLayer();
   private static final Map<ServerLevel, EmptyTemplate> EMPTY_TEMPLATES = new MapMaker().weakKeys().makeMap();
+  private static final ChunkPacketFactory CHUNK_PACKET_FACTORY = resolveChunkPacketFactory();
 
   private ChunkCodec() {
   }
@@ -365,7 +371,7 @@ final class ChunkCodec {
   }
 
   private record EmptyTemplate(EmptyLayout layout, ClientboundLevelChunkPacketData chunkData, ClientboundLightUpdatePacketData lightData,
-    int bytes, ChunkData.Signature signature) {
+    byte[] payloadSuffix, int bytes, ChunkData.Signature signature) {
   }
 
   private static Holder<Biome> uniformAirBiome(LevelChunkSection[] sections) {
@@ -439,19 +445,76 @@ final class ChunkCodec {
     EmptyTemplate template = EMPTY_TEMPLATES.computeIfAbsent(level, ignored -> {
       ChunkData built = encode(level, 0, 0, sections, Map.of(), List.of(),
         output -> writeLight(output, skyLight, blockLight), true, false, Integer.MIN_VALUE);
+      byte[] suffix = CHUNK_PACKET_FACTORY != null ? null : encodePayloadSuffix(level, built.packet());
       return new EmptyTemplate(layout, PacketAccess.chunkData(built.packet()), PacketAccess.lightData(built.packet()),
-        built.bytes(), built.signature());
+        suffix, built.bytes(), built.signature());
     });
     if (!template.layout().equals(layout)) {
       return null;
     }
-    var packet = new ClientboundLevelChunkWithLightPacket(x, z, template.chunkData(), template.lightData());
+    var packet = CHUNK_PACKET_FACTORY != null
+      ? CHUNK_PACKET_FACTORY.create(x, z, template.chunkData(), template.lightData())
+      : decodeWithCoordinates(level, x, z, template.payloadSuffix());
     packet.setReady(true);
     if (!updates) {
       return new ChunkData(packet, template.bytes(), null, null, null, false, Integer.MIN_VALUE);
     }
     return new ChunkData(packet, template.bytes(), null, template.signature(),
       LightPacketAccess.packet(x, z, template.lightData()), false, Integer.MIN_VALUE);
+  }
+
+  private static byte[] encodePayloadSuffix(ServerLevel level, ClientboundLevelChunkWithLightPacket packet) {
+    ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(1024, MAX_PACKET_BYTES);
+    try {
+      var output = new RegistryFriendlyByteBuf(buffer, level.registryAccess());
+      ClientboundLevelChunkWithLightPacket.STREAM_CODEC.encode(output, packet);
+      int suffixLength = output.writerIndex() - 8;
+      byte[] suffix = new byte[suffixLength];
+      output.getBytes(8, suffix);
+      return suffix;
+    } finally {
+      buffer.release();
+    }
+  }
+
+  private static ClientboundLevelChunkWithLightPacket decodeWithCoordinates(ServerLevel level, int x, int z, byte[] suffix) {
+    ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(8 + suffix.length, MAX_PACKET_BYTES);
+    try {
+      var output = new RegistryFriendlyByteBuf(buffer, level.registryAccess());
+      output.writeInt(x);
+      output.writeInt(z);
+      output.writeBytes(suffix);
+      return ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(output);
+    } finally {
+      buffer.release();
+    }
+  }
+
+  private static ChunkPacketFactory resolveChunkPacketFactory() {
+    var lookup = MethodHandles.lookup();
+    try {
+      MethodType ctorType = MethodType.methodType(void.class, int.class, int.class,
+        ClientboundLevelChunkPacketData.class, ClientboundLightUpdatePacketData.class);
+      MethodHandle target = lookup.findConstructor(ClientboundLevelChunkWithLightPacket.class, ctorType);
+      MethodType invoked = ctorType.changeReturnType(ClientboundLevelChunkWithLightPacket.class);
+      CallSite site = LambdaMetafactory.metafactory(
+        lookup,
+        "create",
+        MethodType.methodType(ChunkPacketFactory.class),
+        invoked,
+        target,
+        invoked
+      );
+      return (ChunkPacketFactory) site.getTarget().invokeExact();
+    } catch (Throwable ignored) {
+      return null;
+    }
+  }
+
+  @FunctionalInterface
+  private interface ChunkPacketFactory {
+    ClientboundLevelChunkWithLightPacket create(int x, int z, ClientboundLevelChunkPacketData chunkData,
+      ClientboundLightUpdatePacketData lightData);
   }
 
   private static ChunkData encode(ServerLevel level, int x, int z, LevelChunkSection[] sections,

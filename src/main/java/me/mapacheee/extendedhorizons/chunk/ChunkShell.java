@@ -1,9 +1,9 @@
 package me.mapacheee.extendedhorizons.chunk;
 
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
+import me.mapacheee.extendedhorizons.compat.RegistryLookup;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -101,10 +101,7 @@ final class ChunkShell {
     if (types == null) {
       ReferenceOpenHashSet<BlockEntityType<?>> resolved = new ReferenceOpenHashSet<>(NON_RENDERED_ENTITY_IDS.size());
       for (String path : NON_RENDERED_ENTITY_IDS) {
-        Identifier id = Identifier.tryParse("minecraft:" + path);
-        if (id != null) {
-          BuiltInRegistries.BLOCK_ENTITY_TYPE.getOptional(id).ifPresent(resolved::add);
-        }
+        RegistryLookup.getOptional(BuiltInRegistries.BLOCK_ENTITY_TYPE, "minecraft:" + path).ifPresent(resolved::add);
       }
       resolved.trim();
       nonRenderedEntities = resolved;
