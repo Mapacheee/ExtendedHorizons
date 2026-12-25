@@ -43,6 +43,10 @@ public final class ChunkSource implements AutoCloseable {
   private final ThreadPoolExecutor workers;
   private final Semaphore permits;
   private static final int MAX_LIGHT_LOADS = 2;
+  private static final int STRIPE_COUNT = 64;
+  private static final int STRIPE_MASK = STRIPE_COUNT - 1;
+  private final Object[] stripes = new Object[STRIPE_COUNT];
+  private final Object lightLock = new Object();
   private final ArrayDeque<LightRead> waitingForLight = new ArrayDeque<>();
   private int lightLoads;
   private final EnumMap<ChunkCodec.DiskIssue, LongAdder> diskIssues = new EnumMap<>(ChunkCodec.DiskIssue.class);
@@ -72,6 +76,9 @@ public final class ChunkSource implements AutoCloseable {
 
   public ChunkSource(Plugin plugin, Config settings) {
     this.plugin = plugin;
+    for (int i = 0; i < STRIPE_COUNT; i++) {
+      this.stripes[i] = new Object();
+    }
     int configuredWorkers = settings.workers();
     int processors = Runtime.getRuntime().availableProcessors();
     int workerCount = Math.min(configuredWorkers, Math.max(1, processors - 1));
@@ -131,6 +138,20 @@ public final class ChunkSource implements AutoCloseable {
     return this.surfaceShell && ChunkShell.supported(((CraftWorld) world).getHandle());
   }
 
+  private Object stripe(int x, int z) {
+    return this.stripes[((x * 0x9e3779b9) ^ (z * 0x85ebca6b)) & STRIPE_MASK];
+  }
+
+  private void withAllStripes(int index, Runnable action) {
+    if (index == STRIPE_COUNT) {
+      action.run();
+      return;
+    }
+    synchronized (this.stripes[index]) {
+      this.withAllStripes(index + 1, action);
+    }
+  }
+
   public CompletableFuture<ChunkData> tryRead(World world, int x, int z, boolean shelled) {
     if (this.closed) {
       return CompletableFuture.completedFuture(null);
@@ -147,7 +168,7 @@ public final class ChunkSource implements AutoCloseable {
     }
     Job job = null;
     boolean start = false;
-    synchronized (this) {
+    synchronized (this.stripe(x, z)) {
       if (this.closed) {
         return CompletableFuture.completedFuture(null);
       }
@@ -215,7 +236,7 @@ public final class ChunkSource implements AutoCloseable {
     }
     Key key = new Key(world.getUID(), x, z, shelled);
     Job job;
-    synchronized (this) {
+    synchronized (this.stripe(x, z)) {
       if (this.closed) {
         return null;
       }
@@ -256,7 +277,7 @@ public final class ChunkSource implements AutoCloseable {
       return;
     }
     UUID worldId = world.getUID();
-    synchronized (this) {
+    synchronized (this.stripe(x, z)) {
       if (!this.closed) {
         this.invalidateKeyLocked(new Key(worldId, x, z, false));
         if (this.surfaceShell) {
@@ -305,7 +326,7 @@ public final class ChunkSource implements AutoCloseable {
 
   private void refresh(Job job) {
     boolean acquired;
-    synchronized (this) {
+    synchronized (this.stripe(job.key.x(), job.key.z())) {
       acquired = !this.closed && !job.invalidated && this.permits.tryAcquire();
       if (acquired) {
         job.holdingPermit = true;
@@ -437,8 +458,11 @@ public final class ChunkSource implements AutoCloseable {
   }
 
   private void recoverLight(LightRead read) {
+    if (this.closed || read.job.finished) {
+      return;
+    }
     LightRead next;
-    synchronized (this) {
+    synchronized (this.lightLock) {
       if (this.closed || read.job.finished) {
         return;
       }
@@ -516,15 +540,15 @@ public final class ChunkSource implements AutoCloseable {
 
   private void finish(Job job, ChunkData data, Throwable failure) {
     boolean retry;
+    boolean wasRecovering;
     LightRead nextLight = null;
-    synchronized (this) {
+    synchronized (this.stripe(job.key.x(), job.key.z())) {
       if (job.finished) {
         return;
       }
-      if (job.recoveringLight) {
+      wasRecovering = job.recoveringLight;
+      if (wasRecovering) {
         job.recoveringLight = false;
-        this.lightLoads--;
-        nextLight = this.nextLightLocked();
       }
       if (job.holdingPermit) {
         job.holdingPermit = false;
@@ -542,6 +566,12 @@ public final class ChunkSource implements AutoCloseable {
           }
           this.cache(job, data);
         }
+      }
+    }
+    if (wasRecovering) {
+      synchronized (this.lightLock) {
+        this.lightLoads--;
+        nextLight = this.nextLightLocked();
       }
     }
     if (nextLight != null) {
@@ -584,7 +614,7 @@ public final class ChunkSource implements AutoCloseable {
     UUID worldId = world.getUID();
     Key rawKey = new Key(worldId, x, z, false);
     Key shelledKey = this.surfaceShell ? new Key(worldId, x, z, true) : null;
-    synchronized (this) {
+    synchronized (this.stripe(x, z)) {
       this.cache.invalidate(rawKey);
       invalidatePending(this.pending.get(rawKey));
       if (shelledKey != null) {
@@ -604,7 +634,7 @@ public final class ChunkSource implements AutoCloseable {
     this.masks.remove(((CraftWorld) world).getHandle());
     UUID id = world.getUID();
     var cancelled = new ArrayList<Job>();
-    synchronized (this) {
+    this.withAllStripes(0, () -> {
       // A world may be reloaded with the same UUID. Do not let a completion
       // repopulate its cache between eviction and invalidating the old reads.
       this.cache.asMap().keySet().removeIf(key -> key.world().equals(id));
@@ -623,6 +653,8 @@ public final class ChunkSource implements AutoCloseable {
         }
       });
       cancelled.forEach(job -> this.pending.remove(job.key, job));
+    });
+    synchronized (this.lightLock) {
       this.waitingForLight.removeIf(read -> read.job.key.world().equals(id));
     }
     for (Job job : cancelled) {
@@ -656,15 +688,17 @@ public final class ChunkSource implements AutoCloseable {
 
   @Override
   public void close() {
-    Job[] jobs;
-    synchronized (this) {
+    Job[][] holder = new Job[1][];
+    this.withAllStripes(0, () -> {
       this.closed = true;
-      this.waitingForLight.clear();
       this.cache.invalidateAll();
       this.cacheBytes.reset();
-      jobs = this.pending.values().toArray(Job[]::new);
+      holder[0] = this.pending.values().toArray(Job[]::new);
+    });
+    synchronized (this.lightLock) {
+      this.waitingForLight.clear();
     }
-    for (Job job : jobs) {
+    for (Job job : holder[0]) {
       job.invalidated = true;
       Cancellable io = job.io;
       if (io != null) {
@@ -693,7 +727,7 @@ public final class ChunkSource implements AutoCloseable {
     private final ChunkData.Revision revision;
     private final World refreshWorld;
     private final CompletableFuture<ChunkData> result = new CompletableFuture<>();
-    private boolean finished;
+    private volatile boolean finished;
     private boolean holdingPermit;
     private volatile boolean recoveringLight;
     private boolean diskUnavailable;
